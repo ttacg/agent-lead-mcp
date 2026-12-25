@@ -369,7 +369,7 @@ test('同目录只读任务（codex read-only + dsh access=read）允许并发�
 });
 
 test('Git worktree 隔离支持同仓双写并发，并在建会话失败时自动回滚', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gdl-orch-wt-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'gdl-orch-wt-')));
   const repo = path.join(root, 'repo');
   fs.mkdirSync(repo, { recursive: true });
   execFileSync('git', ['init', '-b', 'main', repo], { stdio: 'ignore' });

@@ -62,12 +62,13 @@ function ancestor(dir, commit, ref) {
 
 export class WorktreeManager {
   /**
-   * @param {string} worktreesDir worktree 与元数据存放根目录（应在非 C 盘状态目录下）
+   * @param {string} worktreesDir worktree 与元数据存放根目录（应在独立状态目录下）
    */
   constructor(worktreesDir, locks = new WorkspaceLockManager(path.resolve(worktreesDir, '../locks'))) {
     this.locks = locks;
-    this.worktreesDir = path.resolve(worktreesDir);
-    fs.mkdirSync(this.worktreesDir, { recursive: true });
+    const resolved = path.resolve(worktreesDir);
+    fs.mkdirSync(resolved, { recursive: true });
+    this.worktreesDir = fs.realpathSync.native(resolved);
   }
 
   /**

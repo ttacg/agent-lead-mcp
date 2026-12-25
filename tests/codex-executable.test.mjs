@@ -332,11 +332,17 @@ test('CodexClient 支持 sandbox 透传与持久化、精简 models、事件分�
 test('DshAcpClient.request 支持请求超时并清理定时器', async () => {
   const client = new DshAcpClient({ executable: process.execPath });
   client.child = { pid: 999999, exitCode: null, signalCode: null, killed: false, stdin: { write: () => true } };
-  await assert.rejects(
-    () => client.request('model/list', {}, { timeoutMs: 30 }),
-    (err) => err.code === 'ACP_REQUEST_TIMEOUT' && /超时/.test(err.message),
-  );
-  assert.equal(client.pending.size, 0);
+  // 模拟真实子进程管道保活事件循环，避免 Node 22 因超时定时器已 unref 而提前取消测试
+  const keepAlive = setTimeout(() => {}, 2000);
+  try {
+    await assert.rejects(
+      () => client.request('model/list', {}, { timeoutMs: 30 }),
+      (err) => err.code === 'ACP_REQUEST_TIMEOUT' && /超时/.test(err.message),
+    );
+    assert.equal(client.pending.size, 0);
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });
 
 test('新线程绑定失败退订，取消仅中断对应 Turn，迟到的完成事件不串轮', async t => {

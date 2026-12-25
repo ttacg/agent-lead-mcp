@@ -171,7 +171,7 @@ for (const enabled of [false, true]) test('MCP stdio 握手、工具与错误容
 });
 
 test('两个 stdio 进程共享增量等待、steer、取消和恢复，模拟 App Server', { timeout: 60000 }, async t => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lead-wait-'));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'lead-wait-')));
   const children = [];
   t.after(async () => {
     await Promise.all(children.map(child => new Promise(resolve => {
