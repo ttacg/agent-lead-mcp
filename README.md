@@ -1,0 +1,215 @@
+# agent-lead-mcp
+
+**English** | [简体中文](README.zh-CN.md)
+
+[![CI](https://github.com/ttacg/agent-lead-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/ttacg/agent-lead-mcp/actions/workflows/ci.yml)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22.13.0-339933.svg)](https://nodejs.org/)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](package.json)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+> **Zero-dependency local MCP orchestrator for running Codex App Server & OpenCode (ACP) in parallel — with cross-process SQLite read/write locks, Git worktree isolation, and cursor-based incremental waiting.**
+
+Use your existing local CLI logins from **Google Antigravity**, **Claude Code**, **Cursor**, **VS Code**, or **Windsurf** — no extra API keys or intermediary proxy services required.
+
+---
+
+## Why `agent-lead-mcp`?
+
+Most agent wrappers just spawn a CLI and dump raw stdout back into your context window. Two parallel tasks corrupt the same working tree, long runs hit MCP timeouts, and large diffs blow up your token budget.
+
+`agent-lead-mcp` solves those engineering problems with pure Node.js built-ins:
+
+| Capability | Typical CLI Wrapper | `agent-lead-mcp` |
+|---|---|---|
+| Dependencies & Auth | Extra SDKs & API keys | **Zero npm deps**, reuses local CLI logins |
+| Concurrent Safety | Tasks overwrite each other | **`node:sqlite` cross-process read/write locks** (parent/child overlap aware + stale PID cleanup) |
+| Parallel Writes | Manual branching | **Automatic Git worktree isolation** with clean-base checks, SHA-256 `context_files`, and safe TTL cleanup |
+| Long Tasks & Timeouts | Blocks until MCP timeout | **Background execution + cursor-based incremental `orch_tasks_wait`** (`unchanged: true` when idle) |
+| Context Hygiene | Dumps raw diffs & thoughts | Separates `commentary` vs `final_answer`, strips huge diffs to `editedFiles`, caps previews |
+| Desktop Automation | Uncoordinated UI clicks | Isolated process + global `locks/desktop/` mutual exclusion |
+| Diagnostics | Guesswork | Offline read-only **`npm run doctor`** with credential redaction |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  Host["MCP Host\n(Antigravity / Claude Code / Cursor / VS Code)"] --> Server["agent-lead-mcp\n(stdio JSON-RPC 2.0)"]
+  Server --> Orch["Orchestrator\n(Sessions / Tasks / Cancel)"]
+  Orch --> Locks["SQLite Locks\n(read/write + desktop)"]
+  Orch --> WT["Git Worktree Manager\n(isolation + safe GC)"]
+  Orch --> State["State Store & Receipts\n(JSONL + byte-offset cursors)"]
+  Orch --> Codex["Codex App Server\n(codex_*)"]
+  Orch --> ACP["OpenCode ACP v1\n(opencode_* / optional dsh_*)"]
+```
+
+For deeper internals, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/STATE_CONTRACT.md](docs/STATE_CONTRACT.md).
+
+---
+
+## 3-Minute Quickstart
+
+### Requirements
+- **Node.js >= 22.13.0** (uses built-in `node:sqlite` and `node:test`)
+- **Git** (required for `isolation: "worktree"`)
+- Logged-in **Codex CLI / Desktop App Server** (required for `codex_*`)
+- Optional: **OpenCode CLI** with ACP support (for `opencode_*`)
+
+### 1. Clone and Run Offline Self-Check
+
+```bash
+git clone https://github.com/ttacg/agent-lead-mcp.git
+cd agent-lead-mcp
+npm run doctor
+npm test
+```
+
+All tests in `npm test` run completely offline against mock stdio servers—no API keys or live models needed.
+
+### 2A. Install as a Google Antigravity Plugin
+
+```bash
+# Default (Codex 6 tools)
+node scripts/install-plugin.mjs
+
+# Enable OpenCode ACP alongside Codex (9 tools)
+node scripts/install-plugin.mjs --acp opencode
+
+# Preview without writing files
+node scripts/install-plugin.mjs --acp opencode --dry-run
+```
+
+> Use `--codex-bin <path-or-cmd>` or `--opencode-bin <path-or-cmd>` if binaries are not on `PATH` (bare command names are preserved without `path.resolve`). To uninstall a managed plugin, run `node scripts/install-plugin.mjs --remove`.
+
+### 2B. Use with Claude Code, Cursor, Claude Desktop, or Windsurf
+
+Generate a clean, credential-free `mcpServers` JSON snippet without creating any files:
+
+```bash
+node scripts/install-plugin.mjs --acp opencode --print-mcp-config
+```
+
+Paste the output into your client's MCP configuration file. For **VS Code** (`mcp.json`), rename the top-level `"mcpServers"` key to `"servers"` and add `"type": "stdio"` inside the server entry.
+
+---
+
+## Example Workflow: Parallel Review + Isolated Feature Work
+
+```jsonc
+// 1. Start a strict read-only Codex review in the background
+codex_task_run({
+  "cwd": "/path/to/repo",
+  "sandbox": "read-only",
+  "prompt": "Audit src/auth.ts for session fixation or token leak risks.",
+  "wait_seconds": 0
+})
+
+// 2. Simultaneously implement a refactor in an isolated Git worktree
+codex_task_run({
+  "cwd": "/path/to/repo",
+  "isolation": "worktree",
+  "title": "Refactor error handling",
+  "prompt": "Centralize HTTP error mapping and run unit tests.",
+  "wait_seconds": 0
+})
+
+// 3. Optionally scout logs/docs with OpenCode in parallel
+opencode_task_run({
+  "cwd": "/path/to/repo",
+  "access": "read",
+  "prompt": "List all callers of legacyParse() across the repo.",
+  "wait_seconds": 0
+})
+
+// 4. Wait incrementally until any task completes
+orch_tasks_wait({
+  "mode": "any",
+  "wait_seconds": 60,
+  "tasks": [
+    { "task_id": "task-review", "cursor": "..." },
+    { "task_id": "task-worktree", "cursor": "..." },
+    { "task_id": "task-scout", "executor": "opencode", "cursor": "..." }
+  ]
+})
+```
+
+---
+
+## MCP Tools
+
+| Tool | Purpose |
+|---|---|
+| `codex_task_run` | Create (`cwd`) or resume (`session_id`) a Codex task. Supports `sandbox`, `isolation: "worktree"`, `context_files`, `images`, `handoff_from`, `writable_roots`, `network_access`, `desktop`, and `subagents`. |
+| `codex_task_control` | `action: "steer"` (send follow-up instruction to a running turn) or `"cancel"`. |
+| `codex_session` | `action`: `open`, `list`, `close`, `models`, or `capabilities`. |
+| `opencode_task_run` | *(When `AGENT_LEAD_ACP=opencode`)* Run/resume OpenCode ACP tasks. Supports `access: "read" \| "write"`, `isolation: "worktree"`, and `context_files`. |
+| `opencode_task_control` | *(When `AGENT_LEAD_ACP=opencode`)* Cancel a running OpenCode task. |
+| `opencode_session` | *(When `AGENT_LEAD_ACP=opencode`)* `open`, `list`, or `close` OpenCode sessions. |
+| `orch_tasks_wait` | Wait for one or more tasks (`mode: "any" \| "all"`, `wait_seconds: 0–120`) using per-task incremental `cursor`s. |
+| `orch_status` | Read-only snapshot of sessions, tasks, workspace/desktop locks, and worktrees without cold-starting agents. |
+| `orch_worktree` | `list` (with optional `inspect: true`), `cleanup` (`task_id`, optional `dry_run`, `force`, `delete_branch`), or `cleanup_expired`. |
+
+*(Optional legacy compatibility: set `AGENT_LEAD_ACP=dsh` or `GEMINI_LEAD_ENABLE_DSH=1` to expose `dsh_*` tools instead of `opencode_*`.)*
+
+---
+
+## Real Permission & Security Boundaries
+
+Be aware of the exact guarantees enforced by the code (details in [SECURITY.md](SECURITY.md)):
+
+| Mode | Actual Enforcement |
+|---|---|
+| Codex `sandbox` omitted (`native`) | **Inherits your local Codex configuration.** No `sandboxPolicy` or `approvalPolicy` is injected. Never assume offline/sandboxed unless specified. |
+| Codex `sandbox: "read-only"` | Explicitly requests `readOnly` sandbox and acquires a shared read lock. |
+| Codex `sandbox: "workspace-write"` | Explicitly requests `workspaceWrite` scoped to `cwd` (plus validated `writable_roots`). `network_access` and `writable_roots` reset on each turn. |
+| OpenCode `access: "read"` | Acquires a shared read lock and prepends an **advisory** read-only prompt instruction. **Not** an OS-level sandbox. Forbidden with `isolation: "worktree"`. |
+| `desktop: true` | Runs in a dedicated Codex process holding the global `locks/desktop/` lock. Non-desktop tasks disable `computer_use`, bundled computer-use plugins, and `cua_repl`. |
+
+---
+
+## Environment Variables
+
+All new variables use the `AGENT_LEAD_*` prefix while keeping full backward compatibility with legacy `GEMINI_*` variables:
+
+| Variable | Legacy Alias | Default | Description |
+|---|---|---|---|
+| `AGENT_LEAD_STATE_DIR` | `GEMINI_DSH_STATE_DIR` | `<repo>/.state` | State snapshots, JSONL logs, SQLite locks, and worktrees |
+| `AGENT_LEAD_ACP` | `GEMINI_LEAD_ACP` | `none` | ACP slot mode: `none`, `opencode`, or `dsh` (`none` overrides legacy enable flag) |
+| `AGENT_LEAD_CODEX_BIN` | `GEMINI_CODEX_BIN` | auto-detect | Explicit Codex executable path or command name |
+| `AGENT_LEAD_OPENCODE_BIN` | `GEMINI_OPENCODE_BIN` | `opencode` | Explicit OpenCode executable path or command name |
+| `AGENT_LEAD_OPENCODE_MODEL` | `GEMINI_OPENCODE_DEFAULT_MODEL` | *(native)* | Optional default OpenCode model |
+| `AGENT_LEAD_OPENCODE_EFFORT` | `GEMINI_OPENCODE_DEFAULT_EFFORT` | *(native)* | Optional default OpenCode reasoning effort |
+| `AGENT_LEAD_SANDBOX_PROXY` | `GEMINI_SANDBOX_PROXY` | *(empty)* | Windows loopback HTTP(S) proxy marker to clear inside offline Codex sandbox commands |
+| `AGENT_LEAD_WORKTREE_GC` | `GEMINI_LEAD_WORKTREE_GC` | disabled | Set to `1` to enable hourly automatic cleanup of eligible expired worktrees |
+| `DSH_PERMISSION_MODE` | — | `workspace-write` | Optional legacy DSH permission mode (`workspace-write` or `danger-full-access`) |
+
+---
+
+## CLI Monitoring & Worktree Management
+
+```bash
+node src/ctl.mjs --codex status
+node src/ctl.mjs --opencode status
+node src/ctl.mjs --codex watch <task-id>
+node src/ctl.mjs --codex cancel <task-id> --json
+node src/ctl.mjs worktree list --inspect --json
+node src/ctl.mjs worktree cleanup --expired --dry-run --json
+```
+
+Windows PowerShell wrappers are also available in `launchers/dsh-ctl.ps1` and `launchers/gemini-lead.ps1`.
+
+---
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [State Contract](docs/STATE_CONTRACT.md)
+- [Troubleshooting & Upgrade Guide](docs/TROUBLESHOOTING.md)
+- [Security Policy](SECURITY.md)
+- [Contributing](CONTRIBUTING.md)
+- [Changelog](CHANGELOG.md)
+
+## License
+
+[MIT](LICENSE) © 2026 ttacg

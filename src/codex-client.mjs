@@ -1,0 +1,578 @@
+import { execFileSync as defaultExecFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DshAcpClient } from './acp-client.mjs';
+import { PACKAGE_VERSION, classifyProxyUrl, resolveCodexBinEnv, resolveSandboxProxy } from './config.mjs';
+import { canonicalizeDirectory } from './workspace-lock.mjs';
+
+const clientInfo = { name: 'agent-lead-mcp', title: 'Agent Lead MCP', version: PACKAGE_VERSION };
+const text = (value) => ({ type: 'text', text: value });
+const CONTROL_RPC_TIMEOUT_MS = 30_000;
+// Opening another thread can queue behind native startup while a turn runs.
+// Keep cancellation and other controls on their shorter deadline.
+const THREAD_OPEN_TIMEOUT_MS = 90_000;
+export function featureArgs({ desktop = false, subagents = false }) {
+  const args = subagents ? ['--enable', 'multi_agent', '--enable', 'multi_agent_v2'] : [];
+  if (desktop) return [...args, '--enable', 'computer_use'];
+  // Only desktop lease holders can load desktop control tools.
+  return [...args, '--disable', 'computer_use',
+    ...['computer-use', 'unified-computer-use'].flatMap(name => ['-c', 'plugins."' + name + '@openai-bundled".enabled=false']),
+    '-c', 'mcp_servers.cua_repl={command="codex",enabled=false}'];
+}
+
+// 保留 App Server 联网代理，仅隔离显式标记的本机回环代理，避免离线沙箱反复重配端口。
+export function sandboxProxyArgs(platform = process.platform, env = process.env) {
+  if (platform !== 'win32') return [];
+  const proxy = resolveSandboxProxy(env);
+  const info = classifyProxyUrl(proxy);
+  if (!info.valid || info.hasCredentials || !info.isLoopback) return [];
+  return ['HTTP_PROXY', 'HTTPS_PROXY']
+    .filter((key) => env[key] === proxy)
+    .flatMap((key) => ['-c', `shell_environment_policy.set.${key}=""`]);
+}
+const toolKinds = {
+  collabAgentToolCall: 'other', commandExecution: 'execute', fileChange: 'edit', mcpToolCall: 'other',
+  dynamicToolCall: 'other', webSearch: 'search', imageView: 'read', imageGeneration: 'other',
+};
+
+/** 在商店升级或非管理员无权列举 WindowsApps 时，自动查找可用的最新版 Codex 可执行文件。 */
+export function resolveCodexExecutable({
+  executable, env = process.env, platform = process.platform,
+  existsSync = fs.existsSync, readdirSync = fs.readdirSync,
+  execFileSync = defaultExecFileSync, readFileSync = fs.readFileSync,
+} = {}) {
+  // 纯命令名交给系统在 PATH 中查找，带目录的路径则必须存在。
+  const isUsable = (value) => value?.trim() && (!/[\\/]/.test(value) || existsSync(value));
+  if (isUsable(executable)) return executable;
+  const envCodexBin = resolveCodexBinEnv(env);
+  if (isUsable(envCodexBin)) return envCodexBin;
+
+  if (platform === 'win32') {
+    const root = path.win32.join(env.ProgramFiles || 'C:\\Program Files', 'WindowsApps');
+    let names = [];
+    try {
+      names = readdirSync(root);
+    } catch {
+      // WindowsApps 可能不存在或无权访问，继续尝试注册表与配置后备路径。
+    }
+
+    const packages = [];
+    for (const name of names) {
+      const match = /^OpenAI\.Codex_(\d+(?:\.\d+)*)(?:_|$)/i.exec(name);
+      if (match) packages.push({ name, version: match[1] });
+    }
+    packages.sort((a, b) => b.version.localeCompare(a.version, 'en', { numeric: true }));
+    for (const { name } of packages) {
+      const file = path.win32.join(root, name, 'app', 'resources', 'codex.exe');
+      if (existsSync(file)) return file;
+    }
+
+    // 非管理员环境无法列举 WindowsApps 时，查询当前用户的 AppModel 注册表定位已装商店版包目录。
+    const regPackages = [];
+    try {
+      const out = execFileSync(
+        'reg.exe',
+        ['query', 'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages'],
+        { encoding: 'utf8', windowsHide: true, timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+      for (const line of String(out || '').split(/\r?\n/)) {
+        const trimmed = line.trim();
+        const pkgName = trimmed.split('\\').at(-1);
+        const match = /^OpenAI\.Codex_(\d+(?:\.\d+)*)(?:_|$)/i.exec(pkgName || '');
+        if (match) regPackages.push({ key: trimmed, version: match[1] });
+      }
+      regPackages.sort((a, b) => b.version.localeCompare(a.version, 'en', { numeric: true }));
+      for (const pkg of regPackages) {
+        try {
+          const valOut = execFileSync('reg.exe', ['query', pkg.key, '/v', 'PackageRootFolder'], {
+            encoding: 'utf8', windowsHide: true, timeout: 3000, stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          const match = /PackageRootFolder\s+REG_\w+\s+(.+)/i.exec(String(valOut || ''));
+          const pkgRoot = match?.[1]?.trim();
+          if (pkgRoot) {
+            const file = path.win32.join(pkgRoot, 'app', 'resources', 'codex.exe');
+            if (existsSync(file)) return file;
+          }
+        } catch {
+          // 忽略单条注册表读取失败，继续尝试下一版本。
+        }
+      }
+    } catch {
+      // 注册表不可用时继续尝试 config.toml 兜底。
+    }
+
+    // 兜底读取用户 Codex 配置中记录的最新 CODEX_CLI_PATH。
+    const codexHome = env.CODEX_HOME || (env.USERPROFILE ? path.win32.join(env.USERPROFILE, '.codex') : '');
+    if (codexHome) {
+      try {
+        const configTxt = readFileSync(path.win32.join(codexHome, 'config.toml'), 'utf8');
+        const match = /^\s*CODEX_CLI_PATH\s*=\s*['"]([^'"]+)['"]/m.exec(String(configTxt || ''));
+        const cliPath = match?.[1]?.trim();
+        if (cliPath && existsSync(cliPath)) return cliPath;
+      } catch {
+        // 配置文件不存在或无权读取时回退至 OAR_CODEX_BIN。
+      }
+    }
+  }
+
+  if (env.OAR_CODEX_BIN?.trim() && existsSync(env.OAR_CODEX_BIN)) return env.OAR_CODEX_BIN;
+  return platform === 'win32' ? 'codex.exe' : 'codex';
+}
+
+// Adapt Codex's official app-server lifecycle to the existing task recorder.
+export class CodexClient {
+  constructor({ stateDir, executable, onExit = () => {}, onSessionUpdate, desktop = false, subagents = false }) {
+    this.profile = { desktop, subagents };
+    this.threadDir = path.join(stateDir, 'threads');
+    fs.mkdirSync(this.threadDir, { recursive: true });
+    this.threads = new Map();
+    this.turns = new Map();
+    this.onSessionUpdate = onSessionUpdate;
+    this.rpc = new DshAcpClient({
+      executable: resolveCodexExecutable({ executable }),
+      args: [...sandboxProxyArgs(), ...featureArgs(this.profile),
+        'app-server', '--listen', 'stdio://'],
+      env: { ELECTRON_RUN_AS_NODE: null, CODEX_WINDOWS_REGISTERED_CORE: null, WORKFLOW_CODEX_DELEGATE: '1' },
+      label: 'Codex app-server',
+      protocolEnvelope: {},
+      initializeParams: { clientInfo, capabilities: { experimentalApi: true } },
+      onNotification: (method, params) => this.#notification(method, params),
+      onExit: (info) => {
+        onExit(info);
+        for (const turn of this.turns.values()) {
+          turn.desktopCalls.clear();
+          turn.drained?.();
+          turn.finish({ stopReason: info.expected ? 'cancelled' : 'crashed' });
+        }
+        this.turns.clear();
+      },
+    });
+  }
+
+  isAlive() { return this.rpc.isAlive(); }
+  get initialized() { return this.rpc.initialized; }
+  stop(ms) {
+    if (!this.profile.desktop && !this.profile.subagents) return this.rpc.stop(ms);
+    return this.stopping ||= this.rpc.stop(ms);
+  }
+
+  async start() {
+    const server = await this.rpc.start();
+    this.rpc.notify('initialized');
+    return server;
+  }
+
+  async #catalog() {
+    if (this.catalog) return this.catalog;
+    const models = [];
+    let cursor = null;
+    do {
+      const page = await this.rpc.request('model/list', { cursor, limit: 100 }, { timeoutMs: CONTROL_RPC_TIMEOUT_MS });
+      models.push(...page.data);
+      cursor = page.nextCursor;
+    } while (cursor);
+    this.catalog = models;
+    return models;
+  }
+
+  async models() {
+    return (await this.#catalog()).filter((model) => !model.hidden).map((model) => ({
+      ...(model.id && model.id !== model.model ? { id: model.id } : {}),
+      model: model.model,
+      ...(model.displayName ? { displayName: model.displayName } : {}),
+      inputModalities: model.inputModalities,
+      isDefault: model.isDefault,
+      defaultReasoningEffort: model.defaultReasoningEffort,
+      supportedReasoningEfforts: model.supportedReasoningEfforts.map((item) => item.reasoningEffort),
+    }));
+  }
+
+  requireVision(name) {
+    const model = this.catalog?.find(m => m.model === name || m.id === name);
+    if (!model?.inputModalities?.includes('image')) throw new Error('模型未声明图片输入能力 ' + name);
+  }
+
+  async inventory(threadId, serverName) {
+    const servers = [];
+    let cursor = null;
+    do {
+      const page = await this.rpc.request('mcpServerStatus/list', { threadId, serverName, cursor, detail: 'toolsAndAuthOnly', limit: 100 }, { timeoutMs: 120_000 });
+      servers.push(...page.data.map(s => ({ name: s.name, tools: Object.keys(s.tools || {}), authStatus: s.authStatus })));
+      cursor = page.nextCursor;
+    } while (cursor);
+    return servers;
+  }
+
+  async features(threadId) {
+    const page = await this.rpc.request('experimentalFeature/list', { threadId, limit: 250 }, { timeoutMs: CONTROL_RPC_TIMEOUT_MS });
+    return Object.fromEntries(page.data.filter(f => ['computer_use','apps','plugins','multi_agent','multi_agent_v2','image_generation'].includes(f.name)).map(f => [f.name, f.enabled]));
+  }
+
+  async checkIsolation(threadId) {
+    if (this.profile.desktop) {
+      let servers;
+      try { servers = await this.inventory(threadId, 'cua_repl'); }
+      catch { throw new Error('Computer Use 工具发现失败或超时'); }
+      if (!servers.some(s => s.name === 'cua_repl' && s.tools.includes('js'))) throw new Error('Computer Use 不可用：未发现 cua_repl/js');
+    }
+    if (this.profile.subagents && !(await this.features(threadId)).multi_agent_v2) throw new Error('multi_agent_v2 未开启');
+  }
+
+  #threadFile(id) {
+    if (typeof id !== 'string' || !/^[\w-]{1,100}$/.test(id)) throw new Error('无效的 Codex 会话 ID。');
+    return path.join(this.threadDir, `${id}.json`);
+  }
+
+  #savedThread(id) {
+    const file = this.#threadFile(id);
+    if (!fs.existsSync(file)) throw new Error('该 Codex 会话不属于 Gemini 主控。');
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  }
+
+  /** 原子持久化 Codex 会话元数据（含 cwd、模型、推理强度与最近沙箱）。 */
+  #saveThreadRecord(record) {
+    const file = this.#threadFile(record.sessionId);
+    const tmp = `${file}.${process.pid}.tmp`;
+    const payload = JSON.stringify({
+      sessionId: record.sessionId,
+      cwd: record.cwd,
+      model: record.model,
+      reasoningEffort: record.reasoningEffort,
+      sandbox: record.sandbox || 'native',
+      updatedAt: record.updatedAt || new Date().toISOString(),
+    });
+    try {
+      fs.writeFileSync(tmp, payload, 'utf8');
+      fs.renameSync(tmp, file);
+    } catch {
+      try {
+        fs.writeFileSync(file, payload, 'utf8');
+      } finally {
+        fs.rmSync(tmp, { force: true });
+      }
+    }
+  }
+
+  /** 在不冷启动子进程的前提下读取已保存的会话元数据。 */
+  getSavedSessionMeta(sessionId) {
+    try {
+      const file = this.#threadFile(sessionId);
+      if (!fs.existsSync(file)) return null;
+      return JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch {
+      return null;
+    }
+  }
+
+  #options(record) {
+    const model = this.catalog.find((entry) => entry.id === record.model || entry.model === record.model);
+    return { sessionId: record.sessionId, configOptions: [
+      { id: 'model', currentValue: record.model, options: this.catalog.filter((entry) => !entry.hidden).map((entry) => entry.model) },
+      { id: 'reasoning_effort', currentValue: record.reasoningEffort,
+        options: ['', ...(model?.supportedReasoningEfforts || []).map((entry) => entry.reasoningEffort)] },
+    ] };
+  }
+
+  async request(method, params = {}) {
+    const { sessionId, cwd } = params;
+    const record = this.threads.get(sessionId);
+    switch (method) {
+      case 'session/new':
+      case 'session/resume': {
+        const saved = sessionId ? this.#savedThread(sessionId) : null;
+        if (saved && canonicalizeDirectory(saved.cwd).compareKey !== canonicalizeDirectory(cwd).compareKey) {
+          throw new Error(`Codex 会话绑定到 ${saved.cwd}。`);
+        }
+        const requestedSandbox = params.sandbox || saved?.sandbox || 'native';
+        if (!['native', 'workspace-write', 'read-only'].includes(requestedSandbox)) {
+          throw new Error('sandbox 只接受 workspace-write 或 read-only。');
+        }
+        await this.#catalog();
+        const opened = await this.rpc.request(saved ? 'thread/resume' : 'thread/start', {
+          cwd, ...(requestedSandbox === 'native' ? {} : { sandbox: requestedSandbox, approvalPolicy: 'never' }),
+          developerInstructions: 'Complete the assigned task within its workspace. ' +
+            'Respect the user’s delegation limits and workspace boundaries. ' +
+            'Use desktop tools only for a task explicitly marked as holding the desktop lease. If sandbox setup or permission errors persist, report the blocked operation and path to Gemini. Do not create a replacement project copy to work around permissions.',
+          ...(saved ? { threadId: sessionId } : { threadSource: 'gemini-lead' }),
+        }, { timeoutMs: THREAD_OPEN_TIMEOUT_MS });
+        const openedRecord = {
+          sessionId: opened.thread.id,
+          openingPolicy: opened.sandbox && { type: opened.sandbox.type, networkAccess: opened.sandbox.networkAccess,
+            writableRoots: opened.sandbox.writableRoots, approvalPolicy: opened.approvalPolicy },
+          cwd,
+          model: opened.model,
+          reasoningEffort: opened.reasoningEffort,
+          sandbox: requestedSandbox,
+          updatedAt: new Date().toISOString(),
+        };
+        try {
+          if (requestedSandbox !== 'native' && (opened.sandbox && opened.sandbox.type !== (requestedSandbox === 'read-only' ? 'readOnly' : 'workspaceWrite') ||
+              opened.approvalPolicy && opened.approvalPolicy !== 'never')) throw new Error('原生线程未接受所需沙箱或审批策略');
+          const options = this.#options(openedRecord);
+          this.#saveThreadRecord(openedRecord);
+          this.threads.set(openedRecord.sessionId, openedRecord);
+          return options;
+        } catch (error) {
+          if (!saved) {
+            try {
+              await this.request('session/close', { sessionId: openedRecord.sessionId });
+            } catch (cause) {
+              error.message += ' rollback thread ' + openedRecord.sessionId + ': ' + cause.message;
+            }
+          }
+          throw error;
+        }
+      }
+      case 'session/list': {
+        const key = cwd && canonicalizeDirectory(cwd).compareKey;
+        const sessions = fs.readdirSync(this.threadDir).filter((name) => name.endsWith('.json'))
+          .flatMap((name) => {
+            try { return [this.#savedThread(name.slice(0, -5))]; } catch { return []; }
+          })
+          .filter((entry) => !key || (process.platform === 'win32' ? entry.cwd.toLowerCase() : entry.cwd) === key)
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        return { sessions };
+      }
+      case 'session/set_config_option': {
+        const { configId, value } = params;
+        if (!record) throw new Error('请先打开或恢复 Codex 会话。');
+        if (configId === 'model') {
+          const model = this.catalog.find((entry) => !entry.hidden && (entry.id === value || entry.model === value));
+          if (!model) throw new Error(`当前 Codex 账号未列出模型 ${value}，请查询 codex_session(action=models)。`);
+          record.model = model.model;
+          record.reasoningEffort = model.defaultReasoningEffort;
+        } else if (configId === 'reasoning_effort') {
+          const model = this.catalog.find((entry) => entry.model === record.model);
+          const supported = (model?.supportedReasoningEfforts || []).map((entry) => entry.reasoningEffort);
+          if (value && supported.length > 0 && !supported.includes(value)) {
+            throw new Error(`模型 ${record.model} 不支持 reasoning_effort="${value}"，可用选项：${supported.join(', ')}。`);
+          }
+          record.reasoningEffort = value || model?.defaultReasoningEffort || null;
+        }
+        record.updatedAt = new Date().toISOString();
+        this.#saveThreadRecord(record);
+        return this.#options(record);
+      }
+      case 'session/prompt':
+        return this.#prompt(record, params);
+      case 'session/close':
+        await this.rpc.request('thread/unsubscribe', { threadId: sessionId }, { timeoutMs: CONTROL_RPC_TIMEOUT_MS });
+        this.threads.delete(sessionId);
+        return {};
+      default:
+        throw new Error(`未知 Codex 会话操作 ${method}。`);
+    }
+  }
+
+  async #prompt(record, { prompt, desktop, sandbox, permissions, images = [] }) {
+    const { writableRoots = [], networkAccess = false, approvalPolicy = 'never' } = permissions?.requested || {};
+    if (images.length) this.requireVision(record.model);
+    if (Boolean(desktop) !== this.profile.desktop) throw new Error('desktop profile mismatch');
+    if (permissions && record.openingPolicy) permissions.threadOpening = record.openingPolicy;
+    const threadId = record.sessionId;
+    const effectiveSandbox = sandbox || record.sandbox || 'native';
+    let finish;
+    const completed = new Promise((resolve) => { finish = resolve; });
+    const desktopCalls = new Set();
+    const turn = { finish, permissions, desktopCalls, streamed: new Set(), finalEmitted: false };
+    this.turns.set(threadId, turn);
+    const input = [...prompt, ...images.map(i => ({ type: 'localImage', path: path.join(record.cwd, i.path) }))];
+    if (networkAccess && process.platform === 'win32') {
+      input.unshift(text('For authorized public HTTPS checks on Windows prefer Node.js https with a descriptive User-Agent. Schannel may fail with SEC_E_NO_CREDENTIALS in the sandbox. Keep TLS verification enabled.'));
+    }
+    if (this.profile.subagents) input.unshift(text('Use native subagents only if useful. Stay in the same sandbox and workspace. Wait for all children and close them before finishing.'));
+    if (effectiveSandbox === 'read-only') input.unshift(text('Read-only review. Do not modify files or external state through any tool, including MCP and apps.'));
+    if (desktop) input.unshift(text('Desktop lease held. Default browser: Google Chrome. Respect app confirmations.'));
+    try {
+      turn.started = this.rpc.request('turn/start', {
+        threadId, input, ...(effectiveSandbox === 'native' ? {} : { approvalPolicy }), cwd: record.cwd, model: record.model, effort: record.reasoningEffort,
+        ...(effectiveSandbox === 'read-only' ? { sandboxPolicy: { type: 'readOnly', networkAccess } } : {}),
+        ...(effectiveSandbox === 'workspace-write' ? { sandboxPolicy: {
+          type: 'workspaceWrite', writableRoots: [record.cwd, ...writableRoots], networkAccess, excludeTmpdirEnvVar: true, excludeSlashTmp: true,
+        } } : {}),
+      }, { timeoutMs: CONTROL_RPC_TIMEOUT_MS });
+      try {
+        turn.id = (await turn.started)?.turn?.id;
+      } catch (error) {
+        // A lost acknowledgement does not mean the server rejected the turn.
+        if (error.code !== 'ACP_REQUEST_TIMEOUT' || this.profile.desktop || this.profile.subagents) throw error;
+        return await completed;
+      }
+      if (permissions && turn.id) permissions.turnAccepted = true;
+      const result = await completed;
+      // A turn interrupt can precede the last desktop tool completion.
+      if (desktopCalls.size && this.isAlive()) {
+        await new Promise(resolve => { turn.drained = resolve; });
+      }
+      if (result.stopReason === 'completed' || effectiveSandbox === 'read-only') {
+        record.sandbox = effectiveSandbox;
+        record.updatedAt = new Date().toISOString();
+        this.#saveThreadRecord(record);
+      }
+      return result;
+    } finally {
+      this.turns.delete(threadId);
+    }
+  }
+
+  notify(method, { sessionId }) {
+    if (method !== 'session/cancel') return;
+    const turn = this.turns.get(sessionId);
+    if (!turn?.started) return Promise.reject(new Error('No active turn'));
+    return turn.started.catch(error => {
+      if (turn.id) return { turn: { id: turn.id } };
+      throw error;
+    }).then((res) => {
+      const turnId = res?.turn?.id;
+      if (!turnId || this.turns.get(sessionId) !== turn) throw new Error('No matching active turn');
+      return this.rpc.request('turn/interrupt', {
+        threadId: sessionId, turnId,
+      }, { timeoutMs: CONTROL_RPC_TIMEOUT_MS });
+    });
+  }
+
+  async steer(sessionId, prompt) {
+    const current = this.turns.get(sessionId);
+    if (!current) throw new Error('该会话当前没有运行中的 Codex turn。');
+    const { turn } = await current.started;
+    return this.rpc.request(
+      'turn/steer',
+      { threadId: sessionId, expectedTurnId: turn.id, input: [text(prompt)] },
+      { timeoutMs: CONTROL_RPC_TIMEOUT_MS },
+    );
+  }
+
+  async capabilities(sessionId) {
+    const record = this.threads.get(sessionId);
+    if (!record) throw new Error('请先打开或恢复 Codex 会话。');
+    const [mcp, skills, features, plugins] = await Promise.allSettled([
+      this.inventory(sessionId),
+      this.rpc.request('skills/list', { cwds: [record.cwd] }, { timeoutMs: CONTROL_RPC_TIMEOUT_MS }),
+      this.features(sessionId),
+      this.rpc.request('plugin/list', { marketplaceKinds: ['local'], cwds: [record.cwd] }, { timeoutMs: CONTROL_RPC_TIMEOUT_MS }),
+    ]);
+    const unavailable = { error: '查询失败或超时' };
+    return {
+      version: this.rpc.serverInfo?.userAgent?.match(/Codex[^/]*\/([\w.-]+)/i)?.[1],
+      profile: this.profile, features: features.value || unavailable,
+      computerUse: !this.profile.desktop ? 'disabled' : !mcp.value ? 'unknown' :
+        mcp.value.some(s => s.name === 'cua_repl' && s.tools.includes('js')) ? 'discovered' : 'unavailable',
+      plugins: plugins.value?.marketplaces?.flatMap(m => m.plugins.filter(p => p.installed).map(p => ({ name: p.name, enabled: p.enabled }))) || unavailable,
+      mcp: mcp.value || unavailable,
+      skills: skills.value?.data.flatMap(e => e.skills.filter(s => s.enabled !== false).map(s => s.name)) || unavailable,
+    };
+  }
+
+  #notification(method, params) {
+    const sessionId = params?.threadId;
+    const active = sessionId ? this.turns.get(sessionId) : null;
+    if (!active) return;
+    const emit = (sessionUpdate, fields) => this.onSessionUpdate({ sessionId, update: { sessionUpdate, ...fields } });
+    if (method === 'thread/settings/updated' && active.permissions) {
+      const { sandboxPolicy: p, approvalPolicy } = params.threadSettings;
+      if (p) active.permissions.effective = {
+        type: p.type, networkAccess: p.networkAccess, approvalPolicy, writableRoots: p.writableRoots,
+        excludeTmpdirEnvVar: p.excludeTmpdirEnvVar, excludeSlashTmp: p.excludeSlashTmp,
+      };
+    }
+    const item = params.item;
+    if (this.profile.desktop && item?.type === 'mcpToolCall') {
+      if (method === 'item/started') active.desktopCalls.add(item.id);
+      if (method === 'item/completed') {
+        active.desktopCalls.delete(item.id);
+        if (!active.desktopCalls.size) active.drained?.();
+      }
+    }
+    if (method === 'item/completed' && item?.type === 'collabAgentToolCall') {
+      emit('native_activity', { agent: { kind: item.tool, status: item.status, threadIds: item.receiverThreadIds?.slice(0, 8) } });
+    }
+    if (method === 'item/completed' && item?.type === 'subAgentActivity') {
+      emit('native_activity', { agent: { threadId: item.agentThreadId, kind: item.kind, model: item.model } });
+    }
+    if (method === 'item/completed' && item?.type === 'imageGeneration' && item.savedPath) {
+      emit('native_activity', { savedPath: item.savedPath });
+    }
+    if (method === 'turn/started') active.id = params.turn?.id;
+    if (method === 'item/agentMessage/delta') {
+      if (active.streamed.size && !active.streamed.has(params.itemId)) {
+        emit('agent_message_chunk', { content: text('\n\n') });
+      }
+      active.streamed.add(params.itemId);
+      emit('agent_message_chunk', { content: text(params.delta) });
+    } else if (method === 'item/reasoning/summaryTextDelta' && params.delta) {
+      emit('agent_thought_chunk', { content: text(params.delta) });
+    } else if (method === 'item/completed' && item?.type === 'agentMessage') {
+      if (!active.streamed.has(item.id) && item.text) {
+        emit('agent_message_chunk', { content: text(item.text) });
+      }
+      if (item.phase === 'final_answer' && item.text) {
+        active.finalEmitted = true;
+        emit('agent_final_message', { content: text(item.text) });
+      } else if (item.phase === 'commentary' && item.text) {
+        emit('agent_thought_chunk', { content: text(item.text) });
+      }
+    } else if (method === 'item/started' && toolKinds[item?.type]) {
+      const changedPaths = item.type === 'fileChange' && Array.isArray(item.changes)
+        ? item.changes.map((change) => change?.path).filter(Boolean)
+        : undefined;
+      const rawInput = ['mcpToolCall','imageGeneration','collabAgentToolCall'].includes(item.type) ? undefined : item.type === 'fileChange' && Array.isArray(item.changes)
+        ? item.changes.map((change) => `${change?.kind?.type || change?.kind || 'edit'}:${change?.path || ''}`).join(', ')
+        : (item.arguments || item.command || item.path || item.changes);
+      emit('tool_call', {
+        toolCallId: item.id,
+        title: item.tool ? `${item.server || 'tool'}/${item.tool}` : item.type,
+        kind: toolKinds[item.type],
+        rawInput,
+        ...(changedPaths?.length ? { changedPaths } : {}),
+      });
+    } else if (method === 'item/completed' && toolKinds[item?.type]) {
+      const changedPaths = item.type === 'fileChange' && Array.isArray(item.changes)
+        ? item.changes.map((change) => change?.path).filter(Boolean)
+        : undefined;
+      const fileSummary = changedPaths?.length ? `已变更 ${changedPaths.length} 个文件: ${changedPaths.join(', ')}` : '';
+      const mcpText = item.result?.content?.filter(part => part.type === 'text' && !/data:image|[a-z0-9+/]{256}/i.test(part.text)).map(part => part.text).join('\n');
+      const exitFailed = item.type === 'commandExecution'
+        && item.exitCode !== undefined && item.exitCode !== null && item.exitCode !== 0;
+      const status = item.status === 'failed' || exitFailed ? 'failed' : (item.status || 'completed');
+      const outputText = item.error?.message
+        || fileSummary
+        || item.aggregatedOutput?.slice(-800)
+        || mcpText?.slice(0, 800)
+        || (exitFailed ? `exitCode=${item.exitCode}` : '');
+      emit('tool_call_update', {
+        toolCallId: item.id,
+        status,
+        ...(changedPaths?.length ? { changedPaths } : {}),
+        content: [text(outputText)],
+      });
+    } else if (method === 'thread/tokenUsage/updated') {
+      const tu = params?.tokenUsage;
+      emit('usage_update', {
+        used: tu?.last?.inputTokens ?? null,
+        size: tu?.modelContextWindow ?? null,
+        totalTokens: tu?.total?.totalTokens ?? null,
+        cachedInputTokens: tu?.total?.cachedInputTokens ?? null,
+        outputTokens: tu?.total?.outputTokens ?? null,
+        reasoningOutputTokens: tu?.total?.reasoningOutputTokens ?? null,
+      });
+    } else if (method === 'turn/completed') {
+      const turn = params?.turn || {};
+      if (active.id && turn.id && active.id !== turn.id) return;
+      if (!active.finalEmitted && Array.isArray(turn.items)) {
+        const finalText = turn.items
+          .filter((entry) => entry?.type === 'agentMessage' && entry?.phase === 'final_answer' && entry?.text)
+          .map((entry) => entry.text)
+          .join('\n\n');
+        if (finalText) {
+          active.finalEmitted = true;
+          emit('agent_final_message', { content: text(finalText) });
+        }
+      }
+      const errObj = turn.error;
+      const errMsg = typeof errObj === 'string'
+        ? errObj
+        : (errObj?.message || (errObj ? JSON.stringify(errObj) : null));
+      active.finish({ stopReason: turn.status || 'completed', error: errMsg });
+    }
+  }
+}

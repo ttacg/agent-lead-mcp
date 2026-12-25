@@ -1,0 +1,5 @@
+{
+  "permissions": {
+    "allow": ["mcp(agent-lead-mcp_agent-lead/*)"]
+  }
+}

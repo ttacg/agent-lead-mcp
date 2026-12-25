@@ -1,0 +1,408 @@
+#!/usr/bin/env node
+import { receipt } from './task-receipt.mjs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { DeepSeekOrchestrator } from './orchestrator.mjs';
+import { CodexClient } from './codex-client.mjs';
+import { WorktreeManager } from './worktree-manager.mjs';
+import {
+  PACKAGE_VERSION,
+  SERVER_NAME,
+  resolveAcpMode,
+  resolveOpenCodeBin,
+  resolveStateDir,
+} from './config.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_STATE_DIR = resolveStateDir(process.env, path.resolve(__dirname, '..', '.state'));
+
+const SERVER_INFO = {
+  name: SERVER_NAME,
+  version: PACKAGE_VERSION,
+};
+
+const acpMode = resolveAcpMode(process.env);
+const openCode = acpMode === 'opencode';
+const prefix = openCode ? 'opencode' : 'dsh';
+const enabled = acpMode !== 'none';
+const worktrees = new WorktreeManager(path.join(DEFAULT_STATE_DIR, 'worktrees'));
+const dsh = enabled ? new DeepSeekOrchestrator({
+  stateDir: DEFAULT_STATE_DIR, worktreeManager: worktrees, openCode, executor: prefix,
+  acpOptions: openCode ? {
+    executable: resolveOpenCodeBin(process.env), args: ['acp'], label: 'OpenCode ACP',
+    env: { ELECTRON_RUN_AS_NODE: null, DEEPSEEK_API_KEY: null },
+  } : {},
+}) : null;
+const codexStateDir = path.join(DEFAULT_STATE_DIR, 'codex');
+const codex = new DeepSeekOrchestrator({
+  stateDir: codexStateDir, lockDir: path.join(DEFAULT_STATE_DIR, 'locks'), worktreeManager: worktrees, executor: 'codex',
+  clientFactory: (hooks) => new CodexClient({ stateDir: codexStateDir, ...hooks }),
+});
+
+const str = { type: 'string' }, bool = { type: 'boolean' };
+const choice = (...values) => ({ ...str, enum: values });
+const object = (properties, required) => ({ type: 'object', properties, required, additionalProperties: false });
+function tool(name, description, properties, ...required) {
+  return { name, description, inputSchema: object(properties, required) };
+}
+const wait_seconds = { type: 'number', description: '默认60，最多120，0立即返回' };
+const item = {
+  task_id: str, cursor: str,
+  ...(enabled ? { executor: choice('codex', prefix) } : {}),
+};
+function executorTools(prefix) {
+  const isCodex = prefix === 'codex';
+  const session = {
+    cwd: str, session_id: str, reuse_latest: bool, model: str, reasoning_effort: str,
+    ...(isCodex ? { sandbox: choice('workspace-write', 'read-only') } : {}),
+  };
+  return [
+    tool(prefix + '_task_run', isCodex
+      ? '绝对 cwd 新建或 session_id 续接。并发写用独立 worktree，桌面操作传 desktop。'
+      : '绝对 cwd 新建或 session_id 续接。只读侦察可传 access="read"（共享读锁与提示约束，强制只读隔离用 Codex）。并发写用独立 worktree。', {
+      ...session, prompt: str, wait_seconds, timeout_seconds: { type: 'number' }, desktop: bool,
+      ...(isCodex ? {
+        writable_roots: { type: 'array', items: str, maxItems: 8 }, network_access: bool,
+        approval_policy: choice('never'), subagents: bool,
+        images: { type: 'array', items: str, maxItems: 6 },
+        handoff_from: { type: 'array', items: str, maxItems: 4 },
+      } : {}),
+      ...(!isCodex ? { access: choice('write', 'read') } : {}),
+      isolation: choice('none', 'worktree'), context_files: { type: 'array', items: str },
+      allow_dirty_base: bool, title: str, ttl_days: { type: 'integer', minimum: 0, maximum: 36500 }, pinned: bool,
+    }, 'prompt'),
+    tool(prefix + '_task_control', 'cancel 传 task_id，可附 reason。' + (isCodex ? 'steer 传运行中 session_id 和 prompt。' : ''), {
+      action: isCodex ? choice('cancel', 'steer') : choice('cancel'), task_id: str, reason: str,
+      ...(isCodex ? { session_id: str, prompt: str } : {}),
+    }, 'action'),
+    tool(prefix + '_session', 'open 传 cwd，close 传 session_id。' + (isCodex ? 'capabilities 需 session_id。' : ''), {
+      action: isCodex ? choice('open', 'list', 'close', 'models', 'capabilities') : choice('open', 'list', 'close'), ...session,
+    }, 'action'),
+  ];
+}
+const TOOLS = [
+  ...executorTools('codex'),
+  ...(enabled ? executorTools(prefix) : []),
+  tool('orch_tasks_wait', '传 tasks:[{task_id,cursor}]，首次可省 cursor。any 等新终态，all 等全部。full 取详情。', {
+    tasks: { type: 'array', minItems: 1, items: object(item, ['task_id']) },
+    mode: choice('any', 'all'), wait_seconds, full: bool,
+  }, 'tasks'),
+  tool('orch_status', '查看会话、任务、共享锁及工作树。', { cwd: str }),
+  tool('orch_worktree', 'list 可 inspect。cleanup 传 task_id，force 会丢弃本地文件。cleanup_expired 仅清理安全到期项。', {
+    action: choice('list', 'cleanup', 'cleanup_expired'), cwd: str, inspect: bool, task_id: str,
+    dry_run: bool, force: bool, delete_branch: bool,
+  }, 'action'),
+];
+
+/** 向 stdout 发送一条标准 JSON-RPC 2.0 响应 */
+function sendJson(payload) {
+  process.stdout.write(JSON.stringify(payload) + '\n', 'utf8');
+}
+
+function sendResult(id, result) {
+  sendJson({ jsonrpc: '2.0', id, result });
+}
+
+function sendError(id, code, message, data) {
+  const err = { code, message };
+  if (data !== undefined) err.data = data;
+  sendJson({ jsonrpc: '2.0', id, error: err });
+}
+
+/** 并发等待多个外部任务（mode: 'any' | 'all'） */
+async function waitMultipleTasks({ tasks, full, mode = 'any', waitSeconds = 60 }) {
+  if (!Array.isArray(tasks) || tasks.length === 0) {
+    throw new Error('tasks 必须是非空数组。');
+  }
+  if (!['any', 'all'].includes(mode)) {
+    throw new Error(`非法 mode：${mode}（仅支持 any 或 all）。`);
+  }
+  const normalized = tasks.map((item, idx) => {
+    const exec = item?.executor ?? 'codex';
+    const taskId = item?.task_id ?? item?.taskId;
+    if (exec !== 'codex' && !(dsh && exec === prefix)) {
+      throw new Error(`tasks[${idx}].executor 不可用。`);
+    }
+    if (typeof taskId !== 'string' || !taskId.trim()) {
+      throw new Error(`tasks[${idx}].task_id 不能为空。`);
+    }
+    if (item.cursor !== undefined && typeof item.cursor !== 'string') throw new Error('cursor 必须是字符串');
+    return { executor: exec, taskId: taskId.trim(), cursor: item.cursor, target: exec === 'codex' ? codex : dsh };
+  });
+
+  if (waitSeconds !== undefined && waitSeconds !== null && (typeof waitSeconds !== 'number' || !Number.isFinite(waitSeconds))) {
+    throw new Error('wait_seconds 必须是有效数字。');
+  }
+  const clampedWait = Math.max(0, Math.min(Number(waitSeconds ?? 60), 120));
+  const deadline = Date.now() + clampedWait * 1000;
+
+  const fetchAll = async (previous = []) => Promise.all(normalized.map(async (item, i) => {
+    if (previous[i]?.responseText !== undefined && previous[i].status !== 'running') return previous[i];
+    try {
+      const detail = await item.target.waitTask({ taskId: item.taskId, waitSeconds: 0, briefRunning: !full });
+      return { executor: item.executor, taskId: item.taskId, ...detail };
+    } catch (err) {
+      return {
+        executor: item.executor,
+        taskId: item.taskId,
+        status: 'error',
+        error: err?.message || String(err),
+      };
+    }
+  }));
+
+  const isSatisfied = (list) => {
+    return list.every(t => t.status !== 'running') || (mode === 'any' && list.some((t, i) =>
+      t.status !== 'running' && (full || !receipt(t, normalized[i].target.store, normalized[i].cursor).unchanged)));
+  };
+
+  let snapshots = await fetchAll();
+  if (clampedWait > 0 && !isSatisfied(snapshots)) {
+    while (Date.now() < deadline) {
+      const remainingMs = Math.max(1, deadline - Date.now());
+      const runningItems = normalized.filter((_, idx) => snapshots[idx].status === 'running');
+      const handles = runningItems
+        .map((item) => item.target.getTaskWaitHandle(item.taskId))
+        .filter((h) => h && h.task.status === 'running');
+
+      if (handles.length > 0 && handles.length === runningItems.length) {
+        let timer;
+        try {
+          const timeoutPromise = new Promise((resolve) => {
+            timer = setTimeout(resolve, remainingMs);
+            timer.unref();
+          });
+          if (mode === 'any') {
+            await Promise.race([...handles.map((h) => h.donePromise), timeoutPromise]);
+          } else {
+            await Promise.race([Promise.all(handles.map((h) => h.donePromise)), timeoutPromise]);
+          }
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } else {
+        await delay(Math.min(300, remainingMs), undefined, { ref: false });
+      }
+
+      snapshots = await fetchAll(snapshots);
+      if (isSatisfied(snapshots)) break;
+    }
+  }
+
+  const runningCount = snapshots.filter((t) => t.status === 'running').length;
+  return {
+    mode,
+    timedOut: !isSatisfied(snapshots),
+    total: snapshots.length,
+    completedCount: snapshots.length - runningCount,
+    runningCount,
+    tasks: snapshots.map((t, i) => receipt(t, normalized[i].target.store, normalized[i].cursor, full)),
+  };
+}
+
+/** 分发 MCP tools/call */
+async function executeTool(name, args = {}) {
+  const schema = TOOLS.find(t => t.name === name)?.inputSchema;
+  if (!schema) throw new Error(`未知工具：${name}`);
+  if (args.cwd !== undefined && args.cwd !== null && (typeof args.cwd !== 'string' || !path.isAbsolute(args.cwd))) {
+    throw new Error('cwd 必须是绝对目录。');
+  }
+
+  for (const key of Object.keys(args)) {
+    const spec = schema.properties[key];
+    if (key === 'approval_policy' && spec && !spec.enum.includes(args[key])) throw new Error('不支持的审批策略');
+    if (spec?.type === 'boolean' && typeof args[key] !== 'boolean') throw new Error(key + ' 必须为布尔值');
+    if (!Object.hasOwn(schema.properties, key)) {
+      const hint = name === 'orch_tasks_wait' ? '，请用 tasks:[{task_id,cursor}]，首次可省 cursor。' : '';
+      throw new Error('不支持参数 ' + key + hint);
+    }
+  }
+  if (name === 'orch_tasks_wait') {
+    return waitMultipleTasks({
+      tasks: args.tasks, full: args.full === true,
+      mode: args.mode ?? 'any',
+      waitSeconds: args.wait_seconds ?? 60,
+    });
+  }
+
+  if (name === 'orch_status') {
+    return {
+      ...(dsh ? { [prefix]: dsh.getStatusSnapshot({ cwd: args.cwd || null }) } : {}),
+      codex: codex.getStatusSnapshot({ cwd: args.cwd || null }),
+      activeLocks: codex.locks.listActiveLocks(),
+      desktopLocks: codex.desktopLocks.listActiveLocks(),
+      worktrees: worktrees.list({ cwd: args.cwd }),
+    };
+  }
+
+  const selected = name.startsWith('codex_') ? codex : dsh;
+  const action = args.action;
+  if (schema.properties.action && !schema.properties.action.enum.includes(action)) throw new Error('无效的 action');
+  if (name === 'orch_worktree') {
+    if (action === 'list') return worktrees.list({ cwd: args.cwd, inspect: args.inspect === true });
+    if (args.dry_run !== undefined && typeof args.dry_run !== 'boolean') throw new Error('dry_run 必须是布尔值');
+    if (args.cwd !== undefined || args.inspect !== undefined) throw new Error('仅 list 支持 cwd 和 inspect');
+    if (action === 'cleanup_expired') {
+      if (args.task_id !== undefined || args.force || args.delete_branch) throw new Error('批量清理不支持单项参数');
+      return worktrees.cleanupExpired({ dryRun: args.dry_run === true });
+    }
+    return worktrees.cleanup({ taskId: args.task_id, deleteBranch: args.delete_branch === true,
+      force: args.force === true, dryRun: args.dry_run === true });
+  }
+
+  if (['close', 'capabilities', 'steer'].includes(action) && !args.session_id?.trim()) throw new Error('session_id 不能为空。');
+  switch (name.endsWith('_task_run') ? 'run' : action) {
+    case 'models':
+      return (await codex.ensureClient()).models();
+
+    case 'capabilities':
+      return (await codex.clientFor(args.session_id)).capabilities(args.session_id);
+
+    case 'steer':
+      if (typeof args.prompt !== 'string' || !args.prompt.trim()) throw new Error('补充指令 prompt 不能为空。');
+      return codex.steer(args.session_id, args.prompt);
+
+    case 'open':
+      return selected.openSession({
+        cwd: args.cwd,
+        sessionId: args.session_id || null,
+        reuseLatest: Boolean(args.reuse_latest),
+        model: args.model || null,
+        reasoningEffort: typeof args.reasoning_effort === 'string' ? args.reasoning_effort : null,
+        ...(args.sandbox !== undefined ? { sandbox: args.sandbox } : {}),
+      });
+
+    case 'list':
+      return selected.listSessions({
+        cwd: args.cwd || null,
+      });
+
+    case 'run':
+      return receipt(await selected.runTask({
+        sessionId: args.session_id || null,
+        cwd: args.cwd || null,
+        prompt: args.prompt,
+        reuseLatest: Boolean(args.reuse_latest),
+        waitSeconds: args.wait_seconds,
+        timeoutSeconds: args.timeout_seconds,
+        model: args.model || null,
+        reasoningEffort: typeof args.reasoning_effort === 'string' ? args.reasoning_effort : null,
+        desktop: args.desktop === true,
+        sandbox: args.sandbox, writableRoots: args.writable_roots, networkAccess: args.network_access,
+        approvalPolicy: args.approval_policy, subagents: args.subagents,
+        images: args.images, handoffFrom: args.handoff_from,
+        access: args.access ?? null,
+        title: args.title, ttlDays: args.ttl_days, pinned: args.pinned,
+        isolation: args.isolation ?? 'none',
+        // 仅显式布尔值 true 可授权使用脏基线。
+        contextFiles: args.context_files ?? [],
+        allowDirtyBase: args.allow_dirty_base === true,
+      }), selected.store);
+
+    case 'cancel':
+      if (!args.task_id?.trim()) throw new Error('task_id 不能为空。');
+      return selected.cancelTask(args.task_id, args.reason || 'gemini_cancel');
+
+    case 'close':
+      return selected.closeSession(args.session_id);
+
+    default:
+      throw new Error(`未知工具：${name}`);
+  }
+}
+
+/** 处理单条 MCP JSON-RPC 请求 */
+async function handleMessage(msg) {
+  const { id, method, params } = msg;
+
+  // 忽略通知（无 id）
+  if (id === undefined) {
+    return;
+  }
+
+  try {
+    if (method === 'initialize') {
+      const protocolVersion = params?.protocolVersion || '2025-03-26';
+      sendResult(id, {
+        protocolVersion,
+        capabilities: {
+          tools: {},
+        },
+        serverInfo: SERVER_INFO,
+      });
+      return;
+    }
+
+    if (method === 'ping') {
+      sendResult(id, {});
+      return;
+    }
+
+    if (method === 'tools/list') {
+      sendResult(id, { tools: TOOLS });
+      return;
+    }
+
+    if (method === 'tools/call') {
+      const toolName = params?.name;
+      const toolArgs = params?.arguments || {};
+      try {
+        const result = await executeTool(toolName, toolArgs);
+        sendResult(id, {
+          content: [{ type: 'text', text: JSON.stringify(result) }],
+          isError: false,
+        });
+      } catch (toolError) {
+        sendResult(id, {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                error: toolError?.message || String(toolError),
+                code: toolError?.code || 'TOOL_EXECUTION_ERROR',
+                ...(toolError?.conflict ? { conflict: toolError.conflict } : {}),
+              }),
+            },
+          ],
+          isError: true,
+        });
+      }
+      return;
+    }
+
+    sendError(id, -32601, `Method not found: ${method}`);
+  } catch (error) {
+    sendError(id, -32603, error?.message || String(error));
+  }
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  let msg;
+  try {
+    msg = JSON.parse(trimmed);
+  } catch (error) {
+    sendError(null, -32700, `Parse error: ${error.message}`);
+    return;
+  }
+  handleMessage(msg);
+});
+
+let shuttingDown = false;
+async function gracefulExit() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    await Promise.allSettled([dsh?.shutdown(), codex.shutdown()]);
+  } finally {
+    process.exit(0);
+  }
+}
+
+rl.on('close', gracefulExit);
+process.on('SIGINT', gracefulExit);
+process.on('SIGTERM', gracefulExit);

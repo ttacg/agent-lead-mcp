@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "agent-lead": {
+      "command": "node",
+      "args": [
+        "<repo-root>/src/mcp-server.mjs"
+      ],
+      "env": {
+        "AGENT_LEAD_STATE_DIR": "<repo-root>/.state"
+      }
+    }
+  }
+}

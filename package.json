@@ -1,0 +1,41 @@
+{
+  "name": "agent-lead-mcp",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency local MCP orchestrator for Codex App Server & OpenCode (ACP) with cross-process SQLite locks, Git worktree isolation, and cursor-based waiting.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ttacg/agent-lead-mcp.git"
+  },
+  "homepage": "https://github.com/ttacg/agent-lead-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/ttacg/agent-lead-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "codex",
+    "opencode",
+    "acp",
+    "multi-agent",
+    "orchestrator",
+    "antigravity",
+    "git-worktree",
+    "nodejs"
+  ],
+  "bin": {
+    "agent-lead-mcp": "./src/mcp-server.mjs",
+    "agent-lead-ctl": "./src/ctl.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "mcp": "node src/mcp-server.mjs",
+    "doctor": "node scripts/doctor.mjs",
+    "install-plugin": "node scripts/install-plugin.mjs"
+  }
+}

@@ -1,0 +1,12 @@
+.state/
+.verification/
+node_modules/
+*.log
+*.tmp
+.env
+.env.*
+*.bak
+*.bak-*
+*.sqlite
+*.sqlite-*
+.DS_Store

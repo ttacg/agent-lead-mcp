@@ -1,0 +1,47 @@
+name: Bug Report
+description: Report a bug, regression, or cross-platform issue in agent-lead-mcp
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please scrub sensitive information before submitting (proxy credentials, personal absolute paths, real session/thread UUIDs, and raw task logs).
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Configure ...
+        2. Call tool ...
+        3. Observe error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `npm run doctor -- --json` (redacted)
+      description: Paste the output after removing any personal paths or private values.
+      render: json
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy checklist
+      options:
+        - label: I have removed proxy credentials, tokens, API keys, and personal absolute paths.
+          required: true
+        - label: I have removed real session/thread IDs and unredacted task logs.
+          required: true

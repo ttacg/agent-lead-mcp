@@ -1,0 +1,148 @@
+/**
+ * 统一版本信息、双轨环境变量解析与代理 URL 安全校验。
+ *
+ * 兼容原则：
+ * - 新变量前缀 `AGENT_LEAD_*` 优先。
+ * - 完整兜底既有 `GEMINI_*` / `DSH_*` / `OAR_CODEX_BIN` 环境变量，确保零破坏升级。
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const packageJsonPath = path.resolve(__dirname, '..', 'package.json');
+const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf8'));
+
+export const PACKAGE_VERSION = pkg.version;
+export const SERVER_NAME = 'agent-lead-mcp';
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+/**
+ * 解析状态存储根目录。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {string} [fallbackDir]
+ * @returns {string}
+ */
+export function resolveStateDir(env = process.env, fallbackDir = path.resolve(__dirname, '..', '.state')) {
+  return env.AGENT_LEAD_STATE_DIR?.trim() || env.GEMINI_DSH_STATE_DIR?.trim() || fallbackDir;
+}
+
+/**
+ * 解析 ACP 槽位模式：'none' | 'opencode' | 'dsh'。
+ * 显式设置的 AGENT_LEAD_ACP / GEMINI_LEAD_ACP（含 'none'）优先于旧的 *_ENABLE_DSH 开关。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {'none' | 'opencode' | 'dsh'}
+ */
+export function resolveAcpMode(env = process.env) {
+  const raw = env.AGENT_LEAD_ACP?.trim() || env.GEMINI_LEAD_ACP?.trim() || '';
+  if (raw) {
+    const normalized = raw.toLowerCase();
+    if (!['none', 'opencode', 'dsh'].includes(normalized)) {
+      throw new Error(`不支持的 ACP 模式：${raw}（仅支持 none、opencode、dsh）。`);
+    }
+    return /** @type {'none' | 'opencode' | 'dsh'} */ (normalized);
+  }
+  if (env.AGENT_LEAD_ENABLE_DSH === '1' || env.GEMINI_LEAD_ENABLE_DSH === '1') {
+    return 'dsh';
+  }
+  return 'none';
+}
+
+/**
+ * 解析 OpenCode 可执行文件路径或命令名。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function resolveOpenCodeBin(env = process.env) {
+  return env.AGENT_LEAD_OPENCODE_BIN?.trim() || env.GEMINI_OPENCODE_BIN?.trim() || 'opencode';
+}
+
+/**
+ * 解析显式覆盖的 Codex 可执行文件路径或命令名。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function resolveCodexBinEnv(env = process.env) {
+  return env.AGENT_LEAD_CODEX_BIN?.trim() || env.GEMINI_CODEX_BIN?.trim() || '';
+}
+
+/**
+ * 解析仅用于 Windows 离线沙箱清空的回环代理标记。
+ * 不再内置任何个人默认端口。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function resolveSandboxProxy(env = process.env) {
+  return env.AGENT_LEAD_SANDBOX_PROXY?.trim() || env.GEMINI_SANDBOX_PROXY?.trim() || '';
+}
+
+/**
+ * 解析 OpenCode 默认模型（未设置时留空以继承原生配置）。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function resolveOpenCodeDefaultModel(env = process.env) {
+  return env.AGENT_LEAD_OPENCODE_MODEL ?? env.GEMINI_OPENCODE_DEFAULT_MODEL ?? '';
+}
+
+/**
+ * 解析 OpenCode 默认推理强度（未设置时留空以继承原生配置）。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function resolveOpenCodeDefaultEffort(env = process.env) {
+  return env.AGENT_LEAD_OPENCODE_EFFORT ?? env.GEMINI_OPENCODE_DEFAULT_EFFORT ?? '';
+}
+
+/**
+ * 解析是否启用自动过期 worktree 回收（默认关闭）。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {boolean}
+ */
+export function resolveWorktreeGcEnabled(env = process.env) {
+  const val = env.AGENT_LEAD_WORKTREE_GC ?? env.GEMINI_LEAD_WORKTREE_GC;
+  return val === '1';
+}
+
+/**
+ * 解析 DSH 可选兼容模式的默认权限策略（默认收紧为 workspace-write）。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {'workspace-write' | 'danger-full-access'}
+ */
+export function resolveDshPermissionMode(env = process.env) {
+  const mode = env.DSH_PERMISSION_MODE?.trim();
+  return mode === 'danger-full-access' ? 'danger-full-access' : 'workspace-write';
+}
+
+/**
+ * 校验并脱敏代理 URL，用于安装器、沙箱隔离与 doctor 诊断。
+ * 绝不原样返回携带用户名/密码的 URL。
+ * @param {string} raw
+ * @returns {{ valid: boolean, hasCredentials: boolean, isLoopback: boolean, sanitized: string | null }}
+ */
+export function classifyProxyUrl(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : '';
+  if (!text) {
+    return { valid: false, hasCredentials: false, isLoopback: false, sanitized: null };
+  }
+  try {
+    const parsed = new URL(text);
+    const isHttp = parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    const hasCredentials = Boolean(parsed.username || parsed.password);
+    const hostname = parsed.hostname.toLowerCase();
+    const isLoopback = isHttp && LOOPBACK_HOSTS.has(hostname) && Boolean(parsed.port);
+    const sanitized = hasCredentials
+      ? `${parsed.protocol}//[redacted]@${parsed.host}`
+      : `${parsed.protocol}//${parsed.host}${parsed.pathname === '/' ? '' : parsed.pathname}`;
+    return {
+      valid: isHttp,
+      hasCredentials,
+      isLoopback,
+      sanitized: isHttp ? sanitized : null,
+    };
+  } catch {
+    return { valid: false, hasCredentials: text.includes('@'), isLoopback: false, sanitized: null };
+  }
+}
