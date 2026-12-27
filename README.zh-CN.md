@@ -136,6 +136,88 @@ orch_tasks_wait({
 })
 ```
 
+### 进阶示例：双 Worktree 并行改接口与前端 → 主控合流与集成验收
+
+两个独立 worktree 各自单测全绿，并**不**代表合起来不会出问题——即使 `git merge` 零冲突，字段名、类型定义或空值处理依然可能发生契约漂移。
+
+**设计边界：** `agent-lead-mcp` 刻意不做自动 merge，只负责把并发写任务隔离到各自的 `agent/<executor>-<taskId>` 分支并保留工作树现场。**合流与合流后验收由 Host 主控 Agent（或开发者）负责**，完整闭环分 5 步：
+
+1. **在干净基线提交共享契约** — 先把接口规格/契约文件（如 `docs/specs/profile-api.md`）落盘并提交。使用 `isolation: "worktree"` 时，`context_files` 必须位于 `cwd` 内，且会校验主目录与各工作树副本的 SHA-256 完全一致。
+2. **基于同一份契约并行派发前后端写任务**（两个任务也可以都用 `codex_task_run`）：
+
+```jsonc
+// 后端接口写任务（分支：agent/codex-task-api）
+codex_task_run({
+  "cwd": "/path/to/repo",
+  "isolation": "worktree",
+  "title": "API: rename displayName field",
+  "context_files": ["docs/specs/profile-api.md"],
+  "prompt": "按 docs/specs/profile-api.md 更新用户资料接口字段，运行后端测试并提交到当前 worktree 分支。",
+  "wait_seconds": 0
+})
+
+// 前端消费写任务（分支：agent/opencode-task-ui）
+opencode_task_run({
+  "cwd": "/path/to/repo",
+  "isolation": "worktree",
+  "title": "UI: consume displayName field",
+  "context_files": ["docs/specs/profile-api.md"],
+  "prompt": "按 docs/specs/profile-api.md 更新前端类型与用户资料组件，运行前端测试并提交到当前 worktree 分支。",
+  "wait_seconds": 0
+})
+```
+
+3. **等待两边结束并巡检工作树**（OpenCode 任务需传 `executor: "opencode"`，首次等待可省略 `cursor`）：
+
+```jsonc
+orch_tasks_wait({
+  "mode": "all",
+  "wait_seconds": 120,
+  "tasks": [
+    { "task_id": "task-api" },
+    { "task_id": "task-ui", "executor": "opencode" }
+  ]
+})
+
+// 检查分支名、dirty 状态、改动文件与未合并提交
+orch_worktree({
+  "action": "list",
+  "cwd": "/path/to/repo",
+  "inspect": true
+})
+```
+
+4. **主控合并并在合流后工作区执行集成验收** — 显式合并两个分支到集成分支，在**合并后**的代码上运行跨端类型检查/契约测试/集成测试；可选再派发一个严格只读的 Codex 任务审阅整包合并 diff：
+
+```bash
+git checkout -b integrate/profile-api
+git merge --no-ff agent/codex-task-api agent/opencode-task-ui
+npm run typecheck && npm run test:integration
+```
+
+```jsonc
+// 可选：独立只读复核合并后的跨端契约一致性
+codex_task_run({
+  "cwd": "/path/to/repo",
+  "sandbox": "read-only",
+  "context_files": ["docs/specs/profile-api.md"],
+  "prompt": "对照 docs/specs/profile-api.md 审查合并后的整包 diff：核对前后端字段名、类型定义、空值处理与契约一致性。",
+  "wait_seconds": 60
+})
+```
+
+5. **验收通过后安全清理临时 worktree** — 先用 `dry_run: true` 预检，确认安全后再传 `delete_branch: true` 删除工作树与已合并分支（注意：`cleanup` 不支持传 `cwd` 或 `inspect`）：
+
+```jsonc
+// 先预检
+orch_worktree({ "action": "cleanup", "task_id": "task-api", "dry_run": true })
+orch_worktree({ "action": "cleanup", "task_id": "task-ui", "dry_run": true })
+
+// 确认安全后清理
+orch_worktree({ "action": "cleanup", "task_id": "task-api", "delete_branch": true })
+orch_worktree({ "action": "cleanup", "task_id": "task-ui", "delete_branch": true })
+```
+
 ---
 
 ## MCP 工具速查

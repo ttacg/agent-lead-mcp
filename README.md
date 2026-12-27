@@ -136,6 +136,88 @@ orch_tasks_wait({
 })
 ```
 
+### End-to-End Example: Parallel API + Frontend Worktrees, Merge & Integration Verification
+
+Green unit tests in two separate worktrees do **not** guarantee the integrated app works—even a conflict-free `git merge` can hide field-name mismatches, type drift, or null-handling bugs.
+
+**Design boundary:** `agent-lead-mcp` intentionally does **not** auto-merge branches. It isolates concurrent writers onto separate `agent/<executor>-<taskId>` branches and preserves their worktrees for inspection. **Merging and post-merge verification are owned by the host orchestrating agent (or the developer)** in five steps:
+
+1. **Commit the shared contract on a clean base** — Save the API spec/schema (e.g., `docs/specs/profile-api.md`) and commit it first. With `isolation: "worktree"`, `context_files` must live inside `cwd` and pass SHA-256 verification between the main directory and each worktree.
+2. **Dispatch both writers against the same contract** — Run backend and frontend tasks in parallel (you can also use `codex_task_run` for both):
+
+```jsonc
+// Backend API writer (branch: agent/codex-task-api)
+codex_task_run({
+  "cwd": "/path/to/repo",
+  "isolation": "worktree",
+  "title": "API: rename displayName field",
+  "context_files": ["docs/specs/profile-api.md"],
+  "prompt": "Update the profile API response to match docs/specs/profile-api.md, run backend tests, and commit your changes to this worktree branch.",
+  "wait_seconds": 0
+})
+
+// Frontend UI writer (branch: agent/opencode-task-ui)
+opencode_task_run({
+  "cwd": "/path/to/repo",
+  "isolation": "worktree",
+  "title": "UI: consume displayName field",
+  "context_files": ["docs/specs/profile-api.md"],
+  "prompt": "Update frontend types and profile components to match docs/specs/profile-api.md, run frontend tests, and commit your changes to this worktree branch.",
+  "wait_seconds": 0
+})
+```
+
+3. **Wait for both tasks and inspect both worktrees** (pass `executor: "opencode"` for OpenCode tasks; `cursor` may be omitted on the first wait):
+
+```jsonc
+orch_tasks_wait({
+  "mode": "all",
+  "wait_seconds": 120,
+  "tasks": [
+    { "task_id": "task-api" },
+    { "task_id": "task-ui", "executor": "opencode" }
+  ]
+})
+
+// Check branch names, dirty status, changed files, and unmerged commits
+orch_worktree({
+  "action": "list",
+  "cwd": "/path/to/repo",
+  "inspect": true
+})
+```
+
+4. **Host merges and runs post-merge integration verification** — Merge both branches onto an integration branch, run cross-layer checks on the **merged** workspace, and optionally dispatch a read-only Codex review over the combined diff:
+
+```bash
+git checkout -b integrate/profile-api
+git merge --no-ff agent/codex-task-api agent/opencode-task-ui
+npm run typecheck && npm run test:integration
+```
+
+```jsonc
+// Optional: independent read-only cross-layer review of the merged repo
+codex_task_run({
+  "cwd": "/path/to/repo",
+  "sandbox": "read-only",
+  "context_files": ["docs/specs/profile-api.md"],
+  "prompt": "Audit the merged diff against docs/specs/profile-api.md: verify API field names, TypeScript types, null/empty handling, and contract consistency across backend and frontend.",
+  "wait_seconds": 60
+})
+```
+
+5. **Clean up temporary worktrees safely after verification passes** — Preview with `dry_run: true` first, then remove both worktrees and their merged branches (do **not** pass `cwd` or `inspect` to `cleanup`):
+
+```jsonc
+// Preview first
+orch_worktree({ "action": "cleanup", "task_id": "task-api", "dry_run": true })
+orch_worktree({ "action": "cleanup", "task_id": "task-ui", "dry_run": true })
+
+// Remove once verified safe
+orch_worktree({ "action": "cleanup", "task_id": "task-api", "delete_branch": true })
+orch_worktree({ "action": "cleanup", "task_id": "task-ui", "delete_branch": true })
+```
+
 ---
 
 ## MCP Tools
