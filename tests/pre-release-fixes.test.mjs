@@ -198,6 +198,9 @@ test('F02: 同一未加载只读会话并发恢复时只派发一个任务', asy
 });
 
 test('P1-2: 专属桌面进程取消超时后强停，drain 漏发 item/completed 按超时退出并释放锁', async (t) => {
+  // Node 22 下 cancelTimer/drainTimer 均为 unref，需保持事件循环存活直到断言完成。
+  const keepAlive = setTimeout(() => {}, 5000);
+  trackShutdown(t, () => clearTimeout(keepAlive));
   // 1. 取消等待超时后强停 dedicated
   let stoppedCount = 0;
   const h1 = createCodexHarness(t, { ignoreInterrupt: true });
@@ -334,12 +337,11 @@ test('F06: ACP 会话控制请求无响应时触发超时', async (t) => {
       async request(method, _params, options) {
         seenOptions.push([method, options?.timeoutMs]);
         return new Promise((_resolve, reject) => {
-          const timer = setTimeout(() => {
+          setTimeout(() => {
             const err = new Error(`timeout ${method}`);
             err.code = 'ACP_REQUEST_TIMEOUT';
             reject(err);
           }, options?.timeoutMs || 5000);
-          timer.unref();
         });
       },
       notify: () => {},
