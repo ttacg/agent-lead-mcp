@@ -8,6 +8,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { DeepSeekOrchestrator } from '../src/orchestrator.mjs';
 import { normalizeContextFileList, resolveContextFiles } from '../src/context-files.mjs';
+import { WorktreeManager } from '../src/worktree-manager.mjs';
 
 const prompt = '  核对需求  ';
 const spec = 'docs/spec.md';
@@ -476,4 +477,90 @@ test('实际执行失败保留工作树，固定保留和过期批处理不能�
   assert.throws(() => manager.cleanup({taskId:result.taskId,force:true}),/PINNED/);
   assert.throws(() => manager.cleanupExpired({force:true}),/force/);
   assert.ok(fs.existsSync(result.cwd));
+});
+
+test('context_files 允许纯文本 CRLF/LF 换行符差异，但拒绝内容变更及二进制字节差异', (t) => {
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'gdl-eol-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const baseCwd = path.join(root, 'base');
+  const effectiveCwd = path.join(root, 'wt');
+  fs.mkdirSync(path.join(baseCwd, 'docs'), { recursive: true });
+  fs.mkdirSync(path.join(effectiveCwd, 'docs'), { recursive: true });
+
+  // 纯文本：主目录含混合 LF/CRLF，工作树为纯 CRLF -> 允许通过并返回工作树目标摘要
+  const textRel = 'docs/spec.md';
+  const baseText = Buffer.from('line1\nline2\r\nline3\n', 'utf8');
+  const wtText = Buffer.from('line1\r\nline2\r\nline3\r\n', 'utf8');
+  fs.writeFileSync(path.join(baseCwd, textRel), baseText);
+  fs.writeFileSync(path.join(effectiveCwd, textRel), wtText);
+  const [resolved] = resolveContextFiles({ baseCwd, effectiveCwd, contextFiles: [textRel] });
+  assert.equal(resolved.bytes, wtText.length);
+  assert.equal(resolved.sha256, createHash('sha256').update(wtText).digest('hex'));
+
+  // 纯文本内容改动 -> 严格拒绝
+  fs.writeFileSync(path.join(effectiveCwd, textRel), 'line1\r\nline2-edited\r\nline3\r\n', 'utf8');
+  assert.throws(() => resolveContextFiles({ baseCwd, effectiveCwd, contextFiles: [textRel] }), {
+    code: 'CONTEXT_FILE_VERSION_MISMATCH',
+  });
+
+  // 含 NUL 字节的二进制文件仅 CRLF/LF 差异 -> 严格拒绝
+  const binRel = 'docs/blob.bin';
+  fs.writeFileSync(path.join(baseCwd, binRel), Buffer.from([0x00, 0x61, 0x0a, 0x62]));
+  fs.writeFileSync(path.join(effectiveCwd, binRel), Buffer.from([0x00, 0x61, 0x0d, 0x0a, 0x62]));
+  assert.throws(() => resolveContextFiles({ baseCwd, effectiveCwd, contextFiles: [binRel] }), {
+    code: 'CONTEXT_FILE_VERSION_MISMATCH',
+  });
+});
+
+test('worktree remove 已注销并清空目录但因目录句柄占用抛错时，cleanup 完成分支与元数据回收且不放行非空目录', (t) => {
+  const { cwd, repo, manager } = fixture(t);
+  const realGit = (args, raw = false) => execFileSync('git', args, {
+    encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
+  })[raw ? 'valueOf' : 'trimEnd']();
+
+  // 场景 A：Git 已注销且仅剩被占用的空目录
+  const idA = 'task-a01';
+  const metaA = manager.create({ cwd, taskId: idA, executor: 'codex' });
+  const wrappedA = new WorktreeManager(manager.worktreesDir, manager.locks, (args, raw = false) => {
+    if (args.includes('worktree') && args.includes('remove')) {
+      realGit(args, raw);
+      fs.mkdirSync(metaA.worktreeRoot);
+      throw new Error("error: failed to delete '" + metaA.worktreeRoot + "': Permission denied");
+    }
+    return realGit(args, raw);
+  });
+  const rmdirMock = t.mock.method(fs, 'rmdirSync', (target) => {
+    if (path.resolve(String(target)).toLowerCase() === path.resolve(metaA.worktreeRoot).toLowerCase()) {
+      const err = new Error('EBUSY: resource busy or locked');
+      err.code = 'EBUSY';
+      throw err;
+    }
+    throw new Error('Unexpected rmdirSync: ' + target);
+  });
+  const resA = wrappedA.cleanup({ taskId: idA, deleteBranch: true });
+  rmdirMock.mock.restore();
+  assert.equal(resA.worktreeDeregistered, true);
+  assert.equal(resA.worktreeRemoved, false);
+  assert.equal(resA.emptyDirRemaining, true);
+  assert.match(resA.removeWarning, /Permission denied/);
+  assert.equal(resA.branchDeleted, true);
+  assert.equal(manager.get(idA), null);
+  assert.equal(realGit(['-C', repo, 'branch', '--list', metaA.branch]), '');
+  const logLines = fs.readFileSync(path.join(manager.worktreesDir, 'cleanup.jsonl'), 'utf8').trim().split('\n');
+  assert.equal(JSON.parse(logLines.at(-1)).worktreeDeregistered, true);
+  fs.rmdirSync(metaA.worktreeRoot);
+
+  // 场景 B：worktree remove 抛错且目录仍未注销或非空 -> 原样抛错并保留元数据与分支
+  const idB = 'task-b02';
+  const metaB = manager.create({ cwd, taskId: idB, executor: 'codex' });
+  const wrappedB = new WorktreeManager(manager.worktreesDir, manager.locks, (args, raw = false) => {
+    if (args.includes('worktree') && args.includes('remove')) {
+      throw new Error('Permission denied (not removed)');
+    }
+    return realGit(args, raw);
+  });
+  assert.throws(() => wrappedB.cleanup({ taskId: idB, deleteBranch: true }), /Permission denied \(not removed\)/);
+  assert.ok(manager.get(idB));
+  assert.ok(realGit(['-C', repo, 'branch', '--list', metaB.branch]).includes(metaB.branch));
+  manager.cleanup({ taskId: idB, deleteBranch: true });
 });

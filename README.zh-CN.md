@@ -143,7 +143,7 @@ orch_tasks_wait({
 **设计边界：** `agent-lead-mcp` 刻意不做自动 merge，只负责把并发写任务隔离到各自的 `agent/<executor>-<taskId>` 分支并保留工作树现场。**合流与合流后验收由 Host 主控 Agent（或开发者）负责**，完整闭环分 5 步：
 
 1. **在干净基线提交共享契约** — 先把接口规格/契约文件（如 `docs/specs/profile-api.md`）落盘并提交。使用 `isolation: "worktree"` 时，`context_files` 必须位于 `cwd` 内，且会校验主目录与各工作树副本的 SHA-256 完全一致。
-2. **基于同一份契约并行派发前后端写任务**（两个任务也可以都用 `codex_task_run`）：
+2. **基于同一份契约并行派发前后端写任务**（两个任务也可以都用 `codex_task_run`）。若为 Codex 显式传了 `sandbox: "workspace-write"`，建议让子智能体只改代码并跑单测，由主控在对应 worktree 中执行提交（因为 worktree 的 `.git` 指向主仓库 `.git/worktrees/`）：
 
 ```jsonc
 // 后端接口写任务（分支：agent/codex-task-api）
@@ -193,6 +193,10 @@ orch_worktree({
 git checkout -b integrate/profile-api
 git merge --no-ff agent/codex-task-api agent/opencode-task-ui
 npm run typecheck && npm run test:integration
+
+# 集成测试与复核通过后，合回原基线分支
+git checkout main
+git merge --ff-only integrate/profile-api
 ```
 
 ```jsonc
@@ -206,7 +210,7 @@ codex_task_run({
 })
 ```
 
-5. **验收通过后安全清理临时 worktree** — 先用 `dry_run: true` 预检，确认安全后再传 `delete_branch: true` 删除工作树与已合并分支（注意：`cleanup` 不支持传 `cwd` 或 `inspect`）：
+5. **验收通过后安全清理临时 worktree** — `orch_worktree` 按原 `baseBranch`（如 `main`）校验 `mergeState`，因此非强制清理前需先合回 `baseBranch`。先用 `dry_run: true` 预检，确认安全后再传 `delete_branch: true` 删除工作树与已合并分支（注意：`cleanup` 不支持传 `cwd` 或 `inspect`）：
 
 ```jsonc
 // 先预检

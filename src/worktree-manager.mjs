@@ -63,9 +63,12 @@ function ancestor(dir, commit, ref) {
 export class WorktreeManager {
   /**
    * @param {string} worktreesDir worktree 与元数据存放根目录（应在独立状态目录下）
+   * @param {WorkspaceLockManager} [locks] 工作区互斥锁管理器
+   * @param {Function} [gitRunner] 可选的 git 执行函数（用于离线测试注入）
    */
-  constructor(worktreesDir, locks = new WorkspaceLockManager(path.resolve(worktreesDir, '../locks'))) {
+  constructor(worktreesDir, locks = new WorkspaceLockManager(path.resolve(worktreesDir, '../locks')), gitRunner = runGit) {
     this.locks = locks;
+    this._runGit = gitRunner;
     const resolved = path.resolve(worktreesDir);
     fs.mkdirSync(resolved, { recursive: true });
     this.worktreesDir = fs.realpathSync.native(resolved);
@@ -378,6 +381,24 @@ export class WorktreeManager {
       .sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   }
 
+  /** 判断目标是否已从 Git worktree 列表注销，且本地仅剩空目录。 */
+  #isDeregisteredEmptyDir(repoRoot, root) {
+    try {
+      if (!fs.existsSync(root)) return false;
+      const lst = fs.lstatSync(root);
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return false;
+      if (fs.readdirSync(root).length > 0) return false;
+      const listed = this._runGit(['-C', repoRoot, 'worktree', 'list', '--porcelain', '-z'], true);
+      const stillRegistered = listed
+        .split('\0\0')
+        .map((r) => r.split('\0'))
+        .some((fields) => fields[0]?.startsWith('worktree ') && same(fields[0].slice(9), root));
+      return !stillRegistered;
+    } catch {
+      return false;
+    }
+  }
+
   cleanup({ taskId, deleteBranch = false, force = false, expiredOnly = false, dryRun = false }, rollback = false) {
     if (force && (expiredOnly || rollback || force !== true)) throw new Error('Unsafe force');
     const meta = this.get(taskId);
@@ -396,11 +417,26 @@ export class WorktreeManager {
         protectionReasons: review.protectionReasons,
       });
       const { repoRoot, worktreeRoot, branch } = review;
-      runGit(['-C', repoRoot, 'worktree','remove', ...(force ? ['--force'] : []), root]);
-      const result = { taskId, repoRoot, worktreeRoot, branch, worktreeRemoved: true, branchDeleted: false };
+      let result;
+      try {
+        this._runGit(['-C', repoRoot, 'worktree','remove', ...(force ? ['--force'] : []), root]);
+        result = { taskId, repoRoot, worktreeRoot, branch, worktreeRemoved: true, branchDeleted: false };
+      } catch (err) {
+        if (!this.#isDeregisteredEmptyDir(repoRoot, root)) throw err;
+        // Windows 上进程占用句柄可能让 git worktree remove 在清空并注销后删空目录失败。
+        try { fs.rmdirSync(root); } catch { /* 句柄仍被占用时允许继续回收分支与元数据。 */ }
+        const emptyDirRemaining = fs.existsSync(root);
+        result = {
+          taskId, repoRoot, worktreeRoot, branch,
+          worktreeRemoved: !emptyDirRemaining,
+          worktreeDeregistered: true,
+          ...(emptyDirRemaining ? { emptyDirRemaining: true, removeWarning: err.message } : {}),
+          branchDeleted: false,
+        };
+      }
       if (deleteBranch) {
         try {
-          runGit(['-C',repoRoot,'branch','-d',branch]);
+          this._runGit(['-C',repoRoot,'branch','-d',branch]);
           result.branchDeleted = true;
         } catch (err) { result.branchError = err.message; }
       }

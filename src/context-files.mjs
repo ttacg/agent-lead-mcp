@@ -40,6 +40,12 @@ export function hasNtfsAds(rawPath) {
   return process.platform === 'win32' && rawPath.replace(/^[a-zA-Z]:/, '').includes(':');
 }
 
+/** 判断两个文件是否仅为 UTF-8 文本的 CRLF/LF 换行符差异（含 NUL 字节按二进制处理）。 */
+function isTextEolEquivalent(bufA, bufB) {
+  if (bufA.includes(0) || bufB.includes(0)) return false;
+  return bufA.toString('utf8').replace(/\r\n/g, '\n') === bufB.toString('utf8').replace(/\r\n/g, '\n');
+}
+
 /** 源文件与工作树副本共用词法、物理边界检查和二进制摘要算法。 */
 function inspectFile(root, candidate) {
   const outside = () => failure('CONTEXT_FILE_OUT_OF_BOUNDS', `上下文路径越界：${candidate}`);
@@ -62,7 +68,7 @@ function inspectFile(root, candidate) {
   } catch (error) {
     throw failure('CONTEXT_FILE_UNREADABLE', `无法读取上下文文件：${real}`, error);
   }
-  return { real, bytes: buf.length, sha256: crypto.createHash('sha256').update(buf).digest('hex') };
+  return { real, buf, bytes: buf.length, sha256: crypto.createHash('sha256').update(buf).digest('hex') };
 }
 
 /** 以项目子目录为映射起点，逐个核对执行目录中的原件版本。 */
@@ -76,7 +82,9 @@ export function resolveContextFiles({ baseCwd, effectiveCwd = baseCwd, contextFi
       throw failure('CONTEXT_FILE_OUT_OF_BOUNDS', `非法上下文路径：${raw}`);
     }
     const candidate = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(base, raw);
-    const { real: sourcePath, bytes, sha256 } = inspectFile(base, candidate);
+    const source = inspectFile(base, candidate);
+    const { real: sourcePath } = source;
+    let { bytes, sha256 } = source;
     const key = pathKey(sourcePath);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -84,10 +92,12 @@ export function resolveContextFiles({ baseCwd, effectiveCwd = baseCwd, contextFi
     let targetPath = sourcePath;
     if (pathKey(base) !== pathKey(effective)) {
       const target = inspectFile(effective, path.resolve(effective, relPath));
-      if (target.sha256 !== sha256) {
+      if (target.sha256 !== sha256 && !isTextEolEquivalent(source.buf, target.buf)) {
         throw failure('CONTEXT_FILE_VERSION_MISMATCH', `工作树与主目录的上下文版本不一致：${relPath}`);
       }
       targetPath = target.real;
+      bytes = target.bytes;
+      sha256 = target.sha256;
     }
     resolved.push({ relPath, sourcePath, targetPath, bytes, sha256 });
   }

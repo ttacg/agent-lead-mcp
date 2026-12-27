@@ -143,7 +143,7 @@ Green unit tests in two separate worktrees do **not** guarantee the integrated a
 **Design boundary:** `agent-lead-mcp` intentionally does **not** auto-merge branches. It isolates concurrent writers onto separate `agent/<executor>-<taskId>` branches and preserves their worktrees for inspection. **Merging and post-merge verification are owned by the host orchestrating agent (or the developer)** in five steps:
 
 1. **Commit the shared contract on a clean base** — Save the API spec/schema (e.g., `docs/specs/profile-api.md`) and commit it first. With `isolation: "worktree"`, `context_files` must live inside `cwd` and pass SHA-256 verification between the main directory and each worktree.
-2. **Dispatch both writers against the same contract** — Run backend and frontend tasks in parallel (you can also use `codex_task_run` for both):
+2. **Dispatch both writers against the same contract** — Run backend and frontend tasks in parallel (you can also use `codex_task_run` for both). If running Codex with explicit `sandbox: "workspace-write"`, let subagents edit and run tests while the host commits inside each worktree (a worktree's `.git` pointer references the main repo's `.git/worktrees/`):
 
 ```jsonc
 // Backend API writer (branch: agent/codex-task-api)
@@ -193,6 +193,10 @@ orch_worktree({
 git checkout -b integrate/profile-api
 git merge --no-ff agent/codex-task-api agent/opencode-task-ui
 npm run typecheck && npm run test:integration
+
+# Once integration checks and review pass, merge back into the original base branch
+git checkout main
+git merge --ff-only integrate/profile-api
 ```
 
 ```jsonc
@@ -206,7 +210,7 @@ codex_task_run({
 })
 ```
 
-5. **Clean up temporary worktrees safely after verification passes** — Preview with `dry_run: true` first, then remove both worktrees and their merged branches (do **not** pass `cwd` or `inspect` to `cleanup`):
+5. **Clean up temporary worktrees safely after verification passes** — `orch_worktree` verifies `mergeState` against the original `baseBranch` (e.g., `main`), so merge back into `baseBranch` before running non-forced cleanup. Preview with `dry_run: true` first, then remove both worktrees and their merged branches (do **not** pass `cwd` or `inspect` to `cleanup`):
 
 ```jsonc
 // Preview first
