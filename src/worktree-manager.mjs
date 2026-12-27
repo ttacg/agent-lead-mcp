@@ -214,6 +214,13 @@ export class WorktreeManager {
         git('check-ref-format', ref);
         if (!ancestor(root, meta.baseCommit, ref)) throw new Error('Base history changed');
         result.mergeState = ancestor(root, result.headCommit, ref) ? 'merged' : 'unmerged';
+      } else if (meta.baseBranch === null) {
+        if (result.headCommit === meta.baseCommit) {
+          result.mergeState = 'merged';
+        } else {
+          const repoHead = runGit(['-C', meta.repoRoot, 'rev-parse', 'HEAD']);
+          result.mergeState = ancestor(root, result.headCommit, repoHead) ? 'merged' : 'unmerged';
+        }
       }
       const ignored = entries.some(e => e.status === '!!');
       return { ...result, state: entries.length ? 'dirty' : 'clean', dirty: Boolean(entries.length),
@@ -328,7 +335,7 @@ export class WorktreeManager {
       if (m?.schemaVersion === 1 && (typeof m.title !== 'string' || typeof m.summary !== 'string'
         || !Number.isFinite(Date.parse(m.createdAt)) || !Object.hasOwn(m, 'lastTaskId')
         || !Object.hasOwn(m, 'lastTaskStatus') || !Object.hasOwn(m, 'lastInspection'))) reasons.add('INVALID_METADATA');
-      if (m?.lastTaskStatus === 'running') reasons.add('ACTIVE_LOCK');
+      if (!inspect && m?.lastTaskStatus === 'running') reasons.add('ACTIVE_LOCK');
       if (m?.pinned && !rollback) reasons.add('PINNED');
       expired = Boolean(m?.expiresAt && Date.parse(m.expiresAt) <= Date.now());
       if (expiredOnly && !expired) reasons.add('NOT_EXPIRED');

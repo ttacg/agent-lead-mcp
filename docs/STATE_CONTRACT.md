@@ -6,7 +6,8 @@ Snapshots, authoritative results, worktree metadata, and CLI management JSON out
 
 ## Task Lifecycle & Observation
 
-- `orchestrator-state.json` and `instances/<pid>.json` expose recent tasks and active processes. If any lock file is corrupt, `lockErrors` indicates the list may be incomplete and contention checks fail conservatively.
+- `orchestrator-state.json` and `instances/<pid>.json` expose all active (`running`) tasks plus the most recent 30 terminal tasks (so long-running tasks are never evicted from cross-process observation/cancellation by short tasks). Once a terminal result is persisted to `.result.json`, older terminal entries are pruned from in-memory maps while remaining readable via `waitTask`. If any lock file is corrupt, `lockErrors` indicates the list may be incomplete and contention checks fail conservatively.
+- In `orch_tasks_wait`, per-task lookup errors (`status: "error"`) are tracked separately (`errorCount` when non-zero) and are not counted in `completedCount`; in `mode: "any"`, an error entry does not interrupt waiting while valid tasks are still running.
 - `tasks/<taskId>.jsonl` records append-only events; `tasks/<taskId>.result.json` stores the authoritative terminal result. Views shallow-merge `task_start`, snapshot entry, `task_end`, and result in that order while preserving top-level `taskId`, `executor`, `sessionId`, and nested `worktree`.
 - Primary statuses: `running`, `completed`, `failed`, `cancelled`, `timed_out`, `crashed`.
 - External cancellation writes `cancel/<taskId>.req.json`. `cancellation.state` transitions through `requested` (request written), `acknowledged` (ACP cancel notification sent or Codex interrupt accepted), and `completed` (terminal state reached).

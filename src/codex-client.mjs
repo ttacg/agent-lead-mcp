@@ -121,8 +121,9 @@ export function resolveCodexExecutable({
 
 // Adapt Codex's official app-server lifecycle to the existing task recorder.
 export class CodexClient {
-  constructor({ stateDir, executable, onExit = () => {}, onSessionUpdate, desktop = false, subagents = false }) {
+  constructor({ stateDir, executable, onExit = () => {}, onSessionUpdate, desktop = false, subagents = false, desktopDrainTimeoutMs = 5000 }) {
     this.profile = { desktop, subagents };
+    this.desktopDrainTimeoutMs = desktopDrainTimeoutMs;
     this.threadDir = path.join(stateDir, 'threads');
     fs.mkdirSync(this.threadDir, { recursive: true });
     this.threads = new Map();
@@ -402,7 +403,19 @@ export class CodexClient {
       const result = await completed;
       // A turn interrupt can precede the last desktop tool completion.
       if (desktopCalls.size && this.isAlive()) {
-        await new Promise(resolve => { turn.drained = resolve; });
+        let drainTimer;
+        try {
+          await Promise.race([
+            new Promise((resolve) => { turn.drained = resolve; }),
+            new Promise((resolve) => {
+              drainTimer = setTimeout(resolve, this.desktopDrainTimeoutMs);
+              drainTimer.unref();
+            }),
+          ]);
+        } finally {
+          if (drainTimer) clearTimeout(drainTimer);
+          turn.drained = null;
+        }
       }
       if (result.stopReason === 'completed' || effectiveSandbox === 'read-only') {
         record.sandbox = effectiveSandbox;

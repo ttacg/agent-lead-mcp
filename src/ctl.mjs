@@ -156,8 +156,9 @@ function printLog(taskId) {
   for (const line of lines) {
     try {
       const ev = JSON.parse(line);
-      if (ev.type === 'assistant_text') {
-        console.log(`[${ev.ts}] [${executor}] ${ev.text.slice(0, 300)}`);
+      if (ev.type === 'assistant_text' || ev.type === 'assistant_final') {
+        const tag = ev.type === 'assistant_final' ? `${executor}:final` : executor;
+        console.log(`[${ev.ts}] [${tag}] ${String(ev.text || '').slice(0, 300)}`);
       } else if (ev.type === 'tool_call') {
         console.log(`[${ev.ts}] [工具调用] ${ev.title} (${ev.inputPreview || ''})`);
       } else if (ev.type === 'tool_result') {
@@ -173,6 +174,7 @@ function printLog(taskId) {
 
 async function watch(taskId) {
   console.log('按 Ctrl+C 退出实时监控...');
+  let misses = 0;
   while (true) {
     const snap = store.readSnapshot();
     const scopedTasks = (snap?.tasks || []).filter(belongsToExecutor);
@@ -180,8 +182,24 @@ async function watch(taskId) {
       ? scopedTasks.find((t) => t.taskId === taskId)
       : scopedTasks.find((t) => t.status === 'running') || scopedTasks[0];
     if (!task) {
+      if (taskId) {
+        const persisted = store.readResult(taskId);
+        if (persisted && belongsToExecutor(persisted)) {
+          console.log(
+            `[${new Date().toLocaleTimeString()}] ${persisted.taskId} | 状态=${persisted.status} | 耗时=${persisted.durationSeconds}s | 事件=${persisted.eventCount}`,
+          );
+          break;
+        }
+        misses += 1;
+        if (misses >= 3) {
+          console.error(`未找到 ${executor} 任务记录：${taskId}`);
+          process.exitCode = 1;
+          break;
+        }
+      }
       console.log(`[${new Date().toLocaleTimeString()}] 当前无 ${executor} 任务记录`);
     } else {
+      misses = 0;
       const last = task.lastTool ? `${task.lastTool.title}(${task.lastTool.status})` : '无';
       console.log(
         `[${new Date().toLocaleTimeString()}] ${task.taskId} | 状态=${task.status} | 耗时=${task.durationSeconds}s | 事件=${task.eventCount} | 工具=${task.toolCallCount} | 最近=${last}`,

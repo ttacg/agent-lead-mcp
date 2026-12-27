@@ -32,7 +32,7 @@ const dsh = enabled ? new DeepSeekOrchestrator({
   stateDir: DEFAULT_STATE_DIR, worktreeManager: worktrees, openCode, executor: prefix,
   acpOptions: openCode ? {
     executable: resolveOpenCodeBin(process.env), args: ['acp'], label: 'OpenCode ACP',
-    env: { ELECTRON_RUN_AS_NODE: null, DEEPSEEK_API_KEY: null },
+    env: { ELECTRON_RUN_AS_NODE: null },
   } : {},
 }) : null;
 const codexStateDir = path.join(DEFAULT_STATE_DIR, 'codex');
@@ -62,7 +62,8 @@ function executorTools(prefix) {
     tool(prefix + '_task_run', isCodex
       ? '绝对 cwd 新建或 session_id 续接。并发写用独立 worktree，桌面操作传 desktop。'
       : '绝对 cwd 新建或 session_id 续接。只读侦察可传 access="read"（共享读锁与提示约束，强制只读隔离用 Codex）。并发写用独立 worktree。', {
-      ...session, prompt: str, wait_seconds, timeout_seconds: { type: 'number' }, desktop: bool,
+      ...session, prompt: str, wait_seconds, timeout_seconds: { type: 'number' },
+      ...(prefix !== 'opencode' ? { desktop: bool } : {}),
       ...(isCodex ? {
         writable_roots: { type: 'array', items: str, maxItems: 8 }, network_access: bool,
         approval_policy: choice('never'), subagents: bool,
@@ -153,9 +154,11 @@ async function waitMultipleTasks({ tasks, full, mode = 'any', waitSeconds = 60 }
     }
   }));
 
+  const isTerminal = (t) => t.status !== 'running' && t.status !== 'error';
   const isSatisfied = (list) => {
-    return list.every(t => t.status !== 'running') || (mode === 'any' && list.some((t, i) =>
-      t.status !== 'running' && (full || !receipt(t, normalized[i].target.store, normalized[i].cursor).unchanged)));
+    if (list.every((t) => t.status !== 'running')) return true;
+    return mode === 'any' && list.some((t, i) =>
+      isTerminal(t) && (full || !receipt(t, normalized[i].target.store, normalized[i].cursor).unchanged));
   };
 
   let snapshots = await fetchAll();
@@ -192,12 +195,15 @@ async function waitMultipleTasks({ tasks, full, mode = 'any', waitSeconds = 60 }
   }
 
   const runningCount = snapshots.filter((t) => t.status === 'running').length;
+  const errorCount = snapshots.filter((t) => t.status === 'error').length;
+  const completedCount = snapshots.filter((t) => isTerminal(t)).length;
   return {
     mode,
-    timedOut: !isSatisfied(snapshots),
+    timedOut: runningCount > 0 && !isSatisfied(snapshots),
     total: snapshots.length,
-    completedCount: snapshots.length - runningCount,
+    completedCount,
     runningCount,
+    ...(errorCount > 0 ? { errorCount } : {}),
     tasks: snapshots.map((t, i) => receipt(t, normalized[i].target.store, normalized[i].cursor, full)),
   };
 }
@@ -315,6 +321,10 @@ async function executeTool(name, args = {}) {
 
 /** 处理单条 MCP JSON-RPC 请求 */
 async function handleMessage(msg) {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    sendError(null, -32600, 'Invalid Request: JSON-RPC message must be an object');
+    return;
+  }
   const { id, method, params } = msg;
 
   // 忽略通知（无 id）
@@ -389,7 +399,9 @@ rl.on('line', (line) => {
     sendError(null, -32700, `Parse error: ${error.message}`);
     return;
   }
-  handleMessage(msg);
+  handleMessage(msg).catch((error) => {
+    sendError(msg && typeof msg === 'object' ? (msg.id ?? null) : null, -32603, error?.message || String(error));
+  });
 });
 
 let shuttingDown = false;

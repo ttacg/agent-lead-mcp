@@ -27,7 +27,7 @@
 | 长任务与超时 | 阻塞等待直到客户端超时 | **后台异步执行 + 游标式增量等待 `orch_tasks_wait`**（无变化时返回 `unchanged: true`） |
 | 上下文瘦身 | 原样倾倒大段 diff 与日志 | 分离 `commentary` / `final_answer`，剥离大 diff 仅保留 `editedFiles`，限制预览体积 |
 | 桌面自动化 | 多个任务同时抢鼠标键盘 | 专属隔离进程 + 全局 `locks/desktop/` 互斥锁 |
-| 环境自检 | 靠报错猜环境 | 离线只读 **`npm run doctor`**，自动脱敏代理凭据 |
+| 环境自检 | 靠报错猜环境 | 离线自检 **`npm run doctor`**（含临时可写/硬链接探测并自动清理），自动脱敏代理凭据 |
 
 ---
 
@@ -55,6 +55,8 @@ flowchart LR
 - **Git**（用于 `isolation: "worktree"`）
 - 已登录的官方 **Codex CLI / 桌面版 App Server**（用于 `codex_*`）
 - 可选：支持 ACP 的 **OpenCode CLI**（用于 `opencode_*`）
+
+> 说明：离线测试全部基于本地 Mock stdio 服务，不覆盖上游 CLI 所有版本矩阵；真实 `codex` / `opencode` 协议兼容性取决于本机安装的官方版本。仓库内 `tests/acp-live-smoke.mjs` 与 `tests/acp-resilience-live.mjs` 为历史 DSH 手工脚本，不随 `npm test` 执行。
 
 ### 1. 克隆并运行离线自检
 
@@ -147,7 +149,7 @@ orch_tasks_wait({
 | `opencode_task_control` | *（启用 `AGENT_LEAD_ACP=opencode` 时）* 取消运行中的 OpenCode 任务。 |
 | `opencode_session` | *（启用 `AGENT_LEAD_ACP=opencode` 时）* `open`、`list`、`close`。 |
 | `orch_tasks_wait` | 并发等待一个或多个任务（`mode: "any" \| "all"`，`wait_seconds: 0–120`），按任务返回独立游标 `cursor`。 |
-| `orch_status` | 只读查看会话、任务、工作区锁、桌面锁与工作树概览，不冷启动执行器。 |
+| `orch_status` | 非冷启动状态快照：查看会话、任务、工作区锁、桌面锁与工作树概览（自动回收僵尸锁与超限历史实例快照）。 |
 | `orch_worktree` | `list`（可选 `inspect: true`）、`cleanup`（`task_id`，可选 `dry_run`、`force`、`delete_branch`）、`cleanup_expired`。 |
 
 *（可选历史兼容：设置 `AGENT_LEAD_ACP=dsh` 或 `GEMINI_LEAD_ENABLE_DSH=1` 时启用 `dsh_*` 工具。）*
@@ -164,6 +166,8 @@ orch_tasks_wait({
 | Codex `sandbox: "read-only"` | 显式请求 `readOnly` 沙箱并获取共享读锁。 |
 | Codex `sandbox: "workspace-write"` | 显式请求限于 `cwd`（及经校验的 `writable_roots`）的写入策略；`network_access` 与额外写目录每轮重置。 |
 | OpenCode `access: "read"` | 获取共享读锁并注入**协作级**只读提示约束。**不是** OS 级只读沙箱；禁与 `isolation: "worktree"` 混用。 |
+| OpenCode 交互式权限请求 | `session/request_permission` 回调**默认一律拒绝**（不自动放行）。 |
+| 旧版 DSH `access: "read"` | 获取共享读锁、注入协作级只读提示，并在 `DSH_PERMISSION_MODE=danger-full-access` 下仍拒绝额外权限申请。 |
 | `desktop: true` | 启动专属 Codex 进程并持有全局 `locks/desktop/` 互斥锁；非桌面任务禁用 `computer_use`、对应捆绑插件与 `cua_repl`。 |
 
 ---

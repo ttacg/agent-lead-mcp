@@ -125,12 +125,13 @@ export function resolveDshPermissionMode(env = process.env) {
 export function classifyProxyUrl(raw) {
   const text = typeof raw === 'string' ? raw.trim() : '';
   if (!text) {
-    return { valid: false, hasCredentials: false, isLoopback: false, sanitized: null };
+    return { valid: false, hasCredentials: false, hasQueryOrHash: false, isLoopback: false, sanitized: null };
   }
   try {
     const parsed = new URL(text);
     const isHttp = parsed.protocol === 'http:' || parsed.protocol === 'https:';
     const hasCredentials = Boolean(parsed.username || parsed.password);
+    const hasQueryOrHash = Boolean(parsed.search || parsed.hash);
     const hostname = parsed.hostname.toLowerCase();
     const isLoopback = isHttp && LOOPBACK_HOSTS.has(hostname) && Boolean(parsed.port);
     const sanitized = hasCredentials
@@ -139,10 +140,11 @@ export function classifyProxyUrl(raw) {
     return {
       valid: isHttp,
       hasCredentials,
+      hasQueryOrHash,
       isLoopback,
       sanitized: isHttp ? sanitized : null,
     };
   } catch {
-    return { valid: false, hasCredentials: text.includes('@'), isLoopback: false, sanitized: null };
+    return { valid: false, hasCredentials: text.includes('@'), hasQueryOrHash: false, isLoopback: false, sanitized: null };
   }
 }

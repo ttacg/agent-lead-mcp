@@ -11,12 +11,13 @@
 
 2. **OpenCode ACP Read-Only Mode (`access: "read"`)**
    - `access: "read"` acquires a cross-process shared read lock and prepends an advisory read-only prompt instruction. It is **not** an OS-level read-only sandbox. Use Codex with `sandbox: "read-only"` when strict sandbox enforcement is required.
+   - Interactive `session/request_permission` callbacks from OpenCode are **denied by default** (not auto-allowed). Legacy DSH `access: "read"` tasks likewise prepend the advisory read-only prompt and deny extra permission requests even under `DSH_PERMISSION_MODE=danger-full-access`.
 
 3. **Desktop Automation (`desktop: true`)**
    - Launches an isolated process holding a global desktop lock (`locks/desktop/`). Only dispatch trusted, authorized UI actions. Never ask agents to bypass CAPTCHAs, 2FA, or authorization prompts.
 
 4. **Proxies and Credentials**
-   - `scripts/install-plugin.mjs` does **not** automatically inherit or persist `HTTP_PROXY` / `HTTPS_PROXY` from your environment and rejects proxy URLs containing embedded credentials (`username:password@`).
+   - `scripts/install-plugin.mjs` does **not** automatically inherit or persist `HTTP_PROXY` / `HTTPS_PROXY` from your environment and rejects proxy URLs containing embedded credentials (`username:password@`) or query/fragment components (`?` / `#`).
    - `scripts/doctor.mjs` redacts proxy credentials from its output.
 
 5. **Handoff Summaries and Logs**
@@ -24,7 +25,7 @@
    - Task JSONL logs under `<state-dir>/tasks/` record agent outputs and tool call previews. Treat the state directory as private and never commit or paste raw logs into public issues.
 
 6. **Installer Safety**
-   - `scripts/install-plugin.mjs` validates `--plugin-name` and `--server-name`, rejects symlinks/junctions, and refuses to overwrite or delete directories not managed by `agent-lead-mcp`.
+   - `scripts/install-plugin.mjs` validates `--plugin-name` and `--server-name`, checks target root and internal destination paths recursively against symlinks/junctions, and refuses to overwrite or delete directories not managed by `agent-lead-mcp`.
 
 ## Supported Versions
 

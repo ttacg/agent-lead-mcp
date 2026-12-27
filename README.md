@@ -27,7 +27,7 @@ Most agent wrappers just spawn a CLI and dump raw stdout back into your context 
 | Long Tasks & Timeouts | Blocks until MCP timeout | **Background execution + cursor-based incremental `orch_tasks_wait`** (`unchanged: true` when idle) |
 | Context Hygiene | Dumps raw diffs & thoughts | Separates `commentary` vs `final_answer`, strips huge diffs to `editedFiles`, caps previews |
 | Desktop Automation | Uncoordinated UI clicks | Isolated process + global `locks/desktop/` mutual exclusion |
-| Diagnostics | Guesswork | Offline read-only **`npm run doctor`** with credential redaction |
+| Diagnostics | Guesswork | Offline self-check **`npm run doctor`** (temp write/hard-link probe, cleaned up) with credential redaction |
 
 ---
 
@@ -55,6 +55,8 @@ For deeper internals, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs
 - **Git** (required for `isolation: "worktree"`)
 - Logged-in **Codex CLI / Desktop App Server** (required for `codex_*`)
 - Optional: **OpenCode CLI** with ACP support (for `opencode_*`)
+
+> Note: Offline tests use local mock stdio servers and do not verify every upstream CLI version. Compatibility with real `codex` / `opencode` protocol features depends on your locally installed official versions. `tests/acp-live-smoke.mjs` and `tests/acp-resilience-live.mjs` are legacy DSH manual scripts and are not run by `npm test`.
 
 ### 1. Clone and Run Offline Self-Check
 
@@ -147,7 +149,7 @@ orch_tasks_wait({
 | `opencode_task_control` | *(When `AGENT_LEAD_ACP=opencode`)* Cancel a running OpenCode task. |
 | `opencode_session` | *(When `AGENT_LEAD_ACP=opencode`)* `open`, `list`, or `close` OpenCode sessions. |
 | `orch_tasks_wait` | Wait for one or more tasks (`mode: "any" \| "all"`, `wait_seconds: 0–120`) using per-task incremental `cursor`s. |
-| `orch_status` | Read-only snapshot of sessions, tasks, workspace/desktop locks, and worktrees without cold-starting agents. |
+| `orch_status` | Non-cold-start status snapshot of sessions, tasks, workspace/desktop locks, and worktrees (reaps stale dead-PID locks and old instance snapshots). |
 | `orch_worktree` | `list` (with optional `inspect: true`), `cleanup` (`task_id`, optional `dry_run`, `force`, `delete_branch`), or `cleanup_expired`. |
 
 *(Optional legacy compatibility: set `AGENT_LEAD_ACP=dsh` or `GEMINI_LEAD_ENABLE_DSH=1` to expose `dsh_*` tools instead of `opencode_*`.)*
@@ -164,6 +166,8 @@ Be aware of the exact guarantees enforced by the code (details in [SECURITY.md](
 | Codex `sandbox: "read-only"` | Explicitly requests `readOnly` sandbox and acquires a shared read lock. |
 | Codex `sandbox: "workspace-write"` | Explicitly requests `workspaceWrite` scoped to `cwd` (plus validated `writable_roots`). `network_access` and `writable_roots` reset on each turn. |
 | OpenCode `access: "read"` | Acquires a shared read lock and prepends an **advisory** read-only prompt instruction. **Not** an OS-level sandbox. Forbidden with `isolation: "worktree"`. |
+| OpenCode interactive permissions | `session/request_permission` callbacks are **denied by default** (not auto-allowed). |
+| Legacy DSH `access: "read"` | Acquires a shared read lock, prepends the advisory read-only prompt instruction, and denies extra permission requests even under `DSH_PERMISSION_MODE=danger-full-access`. |
 | `desktop: true` | Runs in a dedicated Codex process holding the global `locks/desktop/` lock. Non-desktop tasks disable `computer_use`, bundled computer-use plugins, and `cua_repl`. |
 
 ---

@@ -75,6 +75,9 @@ if (proxyUrl) {
   if (info.hasCredentials) {
     throw new Error('拒绝将包含认证信息（username:password）的代理 URL 写入配置或打印输出，请在运行环境外部注入代理变量。');
   }
+  if (info.hasQueryOrHash) {
+    throw new Error('拒绝将包含查询参数或片段（? / #）的代理 URL 写入配置或打印输出，避免泄露内嵌令牌。');
+  }
   if (!info.valid) {
     throw new Error('非法的 --proxy 地址：仅支持 http:// 或 https:// URL。');
   }
@@ -89,7 +92,7 @@ const nodeBin = normalizeExecutable(values['node-bin']) || process.execPath.repl
 
 const renderedEnv = {
   AGENT_LEAD_STATE_DIR: stateDir,
-  ...(acpMode !== 'none' ? { AGENT_LEAD_ACP: acpMode } : {}),
+  AGENT_LEAD_ACP: acpMode,
   ...(acpMode === 'dsh' ? { DSH_PERMISSION_MODE: values['dsh-permission-mode'] } : {}),
   ...(values['codex-bin'] ? { AGENT_LEAD_CODEX_BIN: normalizeExecutable(values['codex-bin']) } : {}),
   ...(values['opencode-bin'] ? { AGENT_LEAD_OPENCODE_BIN: normalizeExecutable(values['opencode-bin']) } : {}),
@@ -149,6 +152,39 @@ function assertSafeManagedTarget(dir) {
   throw new Error(`拒绝覆盖或删除非托管目录：${dir}（缺少 ${MANAGED_MARKER} 或受信任的 plugin.json）。`);
 }
 
+/** 校验目标子路径不是符号链接/目录联接且类型匹配 */
+function assertSafeTargetPath(targetPath, expectedType) {
+  const stat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (stat.isSymbolicLink()) {
+    throw new Error(`拒绝操作符号链接/目录联接：${targetPath}`);
+  }
+  if (expectedType === 'dir' && !stat.isDirectory()) {
+    throw new Error(`目标路径类型冲突（期望目录）：${targetPath}`);
+  }
+  if (expectedType === 'file' && !stat.isFile()) {
+    throw new Error(`目标路径类型冲突（期望文件）：${targetPath}`);
+  }
+}
+
+/** 递归预检待写入目录与配置文件，防止目标内部存在符号链接/目录联接逃逸 */
+function assertSafeInstallTree(srcDir, dstDir) {
+  assertSafeTargetPath(dstDir, 'dir');
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      assertSafeInstallTree(srcPath, dstPath);
+    } else {
+      assertSafeTargetPath(dstPath, 'file');
+    }
+  }
+  if (srcDir === sourcePluginDir) {
+    assertSafeTargetPath(path.join(dstDir, 'mcp_config.json'), 'file');
+    assertSafeTargetPath(path.join(dstDir, MANAGED_MARKER), 'file');
+  }
+}
+
 if (values.remove) {
   if (fs.existsSync(targetDir)) {
     assertSafeManagedTarget(targetDir);
@@ -164,6 +200,7 @@ if (values.remove) {
 
 if (fs.existsSync(targetDir)) {
   assertSafeManagedTarget(targetDir);
+  assertSafeInstallTree(sourcePluginDir, targetDir);
   if (!values.force) {
     const existingConfigPath = path.join(targetDir, 'mcp_config.json');
     const renderedText = JSON.stringify(renderedMcpConfig, null, 2) + '\n';
@@ -175,6 +212,7 @@ if (fs.existsSync(targetDir)) {
 
 /** 递归复制目录 */
 function copyDir(src, dst) {
+  assertSafeTargetPath(dst, 'dir');
   fs.mkdirSync(dst, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
     const srcPath = path.join(src, entry.name);
@@ -182,6 +220,7 @@ function copyDir(src, dst) {
     if (entry.isDirectory()) {
       copyDir(srcPath, dstPath);
     } else {
+      assertSafeTargetPath(dstPath, 'file');
       fs.copyFileSync(srcPath, dstPath);
     }
   }
@@ -189,13 +228,17 @@ function copyDir(src, dst) {
 
 if (!values['dry-run']) {
   copyDir(sourcePluginDir, targetDir);
+  const configTarget = path.join(targetDir, 'mcp_config.json');
+  const markerTarget = path.join(targetDir, MANAGED_MARKER);
+  assertSafeTargetPath(configTarget, 'file');
+  assertSafeTargetPath(markerTarget, 'file');
   fs.writeFileSync(
-    path.join(targetDir, 'mcp_config.json'),
+    configTarget,
     JSON.stringify(renderedMcpConfig, null, 2) + '\n',
     'utf8',
   );
   fs.writeFileSync(
-    path.join(targetDir, MANAGED_MARKER),
+    markerTarget,
     JSON.stringify({ managedBy: 'agent-lead-mcp', version: PACKAGE_VERSION, pluginName, serverName }, null, 2) + '\n',
     'utf8',
   );
