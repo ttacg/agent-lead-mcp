@@ -119,6 +119,32 @@ export class WorktreeManager {
     }
   }
 
+  /** 校验工作树实际执行子目录存在、为真实目录且未解析到工作树之外。 */
+  assertEffectiveCwd(worktreeRoot, effectiveCwd) {
+    const outOfBounds = (reason) => Object.assign(new Error(`工作树执行目录越界或无效（${reason}）：${effectiveCwd}`), {
+      code: 'WORKTREE_PATH_OUT_OF_BOUNDS',
+    });
+    let canonicalRoot;
+    let effectiveReal;
+    try {
+      canonicalRoot = real(worktreeRoot);
+    } catch {
+      throw outOfBounds('root_unreadable');
+    }
+    if (!same(canonicalRoot, worktreeRoot)) throw outOfBounds('root_mismatch');
+    try {
+      effectiveReal = real(effectiveCwd);
+    } catch {
+      throw outOfBounds('missing_or_unreadable');
+    }
+    if (!fs.statSync(effectiveReal).isDirectory()) throw outOfBounds('not_directory');
+    if (!same(effectiveReal, effectiveCwd)) throw outOfBounds('symlink_or_alias');
+    if (!same(canonicalRoot, effectiveReal) && !isWithinDirectory(canonicalRoot, effectiveReal)) {
+      throw outOfBounds('outside_worktree');
+    }
+    return effectiveReal;
+  }
+
   /** 始终从固定提交创建工作树，避免检查后 HEAD 移动。 */
   create({ taskId, executor, cwd, baseCommit = null, title, prompt, ttlDays = 7, pinned = false }) {
     this.validateTaskId(taskId);
@@ -154,6 +180,8 @@ export class WorktreeManager {
 
     try {
       const canonicalRoot = fs.realpathSync.native(worktreeRoot);
+      const effectiveCwd = path.join(canonicalRoot, relSubdir);
+      this.assertEffectiveCwd(canonicalRoot, effectiveCwd);
       const createdAt = now();
       const meta = {
         schemaVersion: 1, worktreeId: taskId, baseBranch,
@@ -167,7 +195,7 @@ export class WorktreeManager {
         baseCwd: base.baseCwd,
         baseCommit: base.baseCommit,
         worktreeRoot: canonicalRoot,
-        effectiveCwd: path.join(canonicalRoot, relSubdir),
+        effectiveCwd,
         branch,
         createdAt,
         kept: true,
@@ -182,7 +210,7 @@ export class WorktreeManager {
         const m = { ...base, taskId, executor: safeExecutor, branch, worktreeRoot,
           effectiveCwd: path.join(worktreeRoot, relSubdir) };
         const check = this.inspect(m);
-        if (this.#verify(m,worktreeRoot) || check.state !== 'clean' || check.headCommit !== base.baseCommit
+        if (this.#verify(m, worktreeRoot, { checkEffectiveCwd: false }) || check.state !== 'clean' || check.headCommit !== base.baseCommit
           || this.#active(worktreeRoot)) throw new Error('Unsafe startup rollback');
         runGit(['-C', repoRoot, 'worktree', 'remove', worktreeRoot]);
         runGit(['-C', repoRoot, 'branch', '-d', branch]);
@@ -299,12 +327,12 @@ export class WorktreeManager {
     return false;
   }
 
-  #verify(m, root) {
+  #verify(m, root, { checkEffectiveCwd = true } = {}) {
     const { repoRoot, baseCwd, effectiveCwd, branch, executor, taskId } = m;
     if (![repoRoot,baseCwd,effectiveCwd].every(p => typeof p === 'string' && path.isAbsolute(p))
       || !same(real(this.worktreesDir), this.worktreesDir) || !same(real(root), root)
       || !same(real(repoRoot), repoRoot) || !same(real(baseCwd), baseCwd)
-      || !same(real(effectiveCwd), effectiveCwd)
+      || (checkEffectiveCwd && !same(real(effectiveCwd), effectiveCwd))
       || !(same(repoRoot,baseCwd) || isWithinDirectory(repoRoot,baseCwd))
       || !same(effectiveCwd, path.join(root,path.relative(repoRoot,baseCwd)))
       || !same(runGit(['-C',repoRoot,'rev-parse','--show-toplevel']), repoRoot)

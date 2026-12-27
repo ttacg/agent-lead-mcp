@@ -200,6 +200,7 @@ export class DeepSeekOrchestrator {
     reasoningEffort = null,
     sandbox = null,
     _sessionLocked = false,
+    _deferSandboxWiden = false,
   }) {
     if (sandbox !== null && sandbox !== undefined) {
       if (this.executor !== 'codex') {
@@ -250,10 +251,11 @@ export class DeepSeekOrchestrator {
           if (!this.#sameDir(existing.cwd, canonical)) {
             throw new Error(`会话 ${targetSessionId} 绑定目录为 ${existing.cwd}，与请求的 ${canonical} 不一致。`);
           }
-          if (existing.activeTaskId && (model || typeof reasoningEffort === 'string' || sandbox)) {
+          const applySandboxNow = this.executor === 'codex' && sandbox && (!_deferSandboxWiden || sandbox === 'read-only');
+          if (existing.activeTaskId && (model || typeof reasoningEffort === 'string' || applySandboxNow)) {
             throw Object.assign(new Error('请先等待或取消当前任务，再更改会话配置。'), { code: 'SESSION_BUSY' });
           }
-          if (this.executor === 'codex' && sandbox) {
+          if (applySandboxNow) {
             existing.sandbox = sandbox;
           }
           existing.lastUsedAt = new Date().toISOString();
@@ -261,7 +263,10 @@ export class DeepSeekOrchestrator {
           action = 'reused';
         } else {
           // 通过原生 ACP session/resume 恢复已持久化会话
-          const effectiveSandbox = sandbox || existing?.sandbox || savedMeta?.sandbox || 'native';
+          const existingSandbox = existing?.sandbox || savedMeta?.sandbox || 'native';
+          const effectiveSandbox = _deferSandboxWiden
+            ? (sandbox === 'read-only' ? 'read-only' : existingSandbox)
+            : (sandbox || existingSandbox);
           const res = await client.request('session/resume', {
             sessionId: targetSessionId,
             cwd: canonical,
@@ -573,10 +578,13 @@ export class DeepSeekOrchestrator {
       // Resolve aliases before identifying a managed tree and checking extra roots.
       if (fs.existsSync(targetCwd)) targetCwd = canonicalizeDirectory(targetCwd).canonical;
       activeWorktree = session?.worktreeMeta || this.worktrees.findByCwd(targetCwd);
-      if (activeWorktree && !fs.existsSync(activeWorktree.effectiveCwd)) {
-        throw Object.assign(new Error(`工作树目录已不存在：${activeWorktree.effectiveCwd}`), {
-          code: 'WORKTREE_NOT_FOUND',
-        });
+      if (activeWorktree) {
+        if (!fs.existsSync(activeWorktree.effectiveCwd)) {
+          throw Object.assign(new Error(`工作树目录已不存在：${activeWorktree.effectiveCwd}`), {
+            code: 'WORKTREE_NOT_FOUND',
+          });
+        }
+        this.worktrees.assertEffectiveCwd(activeWorktree.worktreeRoot, activeWorktree.effectiveCwd);
       }
       if (session && cwd && !this.#sameDir(session.cwd, canonicalizeDirectory(cwd).canonical)) {
         throw new Error(`会话 ${sessionId} 绑定到 ${session.cwd}。`);
@@ -628,18 +636,11 @@ export class DeepSeekOrchestrator {
         });
         await dedicated.start();
       }
-      const inheritedSandbox = session?.sandbox ?? savedMeta?.sandbox ?? null;
       const explicitSandbox = sandbox !== undefined && sandbox !== null ? sandbox : null;
-      // 恢复已有会话时，仅在显式收紧到 read-only 时提前透传给 openSession；
+      // 恢复或自动复用已有会话时，仅在显式收紧到 read-only 时提前透传并持久化；
       // 权限放宽（如 read-only -> workspace-write）在拿锁并跑完 turn 后再持久化，
       // 防止锁冲突或启动失败永久污染原会话的默认沙箱。
-      const openSandbox = codex
-        ? (sessionId
-          ? (explicitSandbox === 'read-only'
-            ? 'read-only'
-            : (inheritedSandbox && inheritedSandbox !== 'native' ? inheritedSandbox : null))
-          : (explicitSandbox && explicitSandbox !== 'native' ? explicitSandbox : null))
-        : null;
+      const openSandbox = codex && explicitSandbox && explicitSandbox !== 'native' ? explicitSandbox : null;
       if (!session || !session.activeInProcess) {
         const opened = await this.openSession({
           cwd: targetCwd, dedicated,
@@ -648,6 +649,7 @@ export class DeepSeekOrchestrator {
           model,
           reasoningEffort,
           _sessionLocked: Boolean(sessionId && lockedSessionIds.has(sessionId)),
+          _deferSandboxWiden: codex,
           ...(openSandbox ? { sandbox: openSandbox } : {}),
         });
         session = this.sessions.get(opened.sessionId);
@@ -1363,35 +1365,59 @@ export class DeepSeekOrchestrator {
       session.imageInteractions = (session.imageInteractions || 0) + imgCalls;
     }
 
-    // 在锁保护下完成巡检，避免清理或下一轮写入改变本轮结果。
-    try {
-      if (task.worktree) this.worktrees.recordUsage(task, this.#formatTaskDetail(task).responseText);
-    } catch (err) {
-      task.worktree.metadataError = err.message;
-      Object.assign(task.worktree, this.worktrees.inspect(task.worktree));
-    } finally {
-      this.locks.release(task.taskId);
-      this.desktopLocks.release(task.taskId);
-    }
+    const finalizeErrors = [];
+    const safeStep = (label, fn) => {
+      try {
+        fn();
+      } catch (err) {
+        const msg = `${label}: ${err?.message || String(err)}`;
+        finalizeErrors.push(msg);
+        console.error(`[finishTask:${task.taskId}] ${msg}`);
+      }
+    };
 
-    this.store.appendTaskEvent(task.taskId, {
-      type: 'task_end', ...task.metadata, taskId: task.taskId, sessionId: task.sessionId, executor: this.executor,
-      ...(task.cancellation ? { cancellation: task.cancellation } : {}),
-      status: task.status,
-      stopReason: task.stopReason,
-      error: task.error,
-      durationSeconds: task.durationSeconds,
-      usage: task.usage,
-      toolCallCount: task.toolOrder.length,
-      ...(task.worktree ? { worktree: task.worktree } : {}),
-    });
     try {
-      this.store.writeResult(task.taskId, this.#formatTaskDetail(task));
-      task.resultPersisted = true;
+      // 在锁保护下完成巡检，避免清理或下一轮写入改变本轮结果。
+      if (task.worktree) {
+        safeStep('worktree_record', () => {
+          try {
+            this.worktrees.recordUsage(task, this.#formatTaskDetail(task).responseText);
+          } catch (err) {
+            task.worktree.metadataError = err.message;
+            Object.assign(task.worktree, this.worktrees.inspect(task.worktree));
+          }
+        });
+      }
+      safeStep('release_workspace_lock', () => this.locks.release(task.taskId));
+      safeStep('release_desktop_lock', () => this.desktopLocks.release(task.taskId));
+
+      if (finalizeErrors.length) task.finalizeErrors = [...finalizeErrors];
+      safeStep('append_task_end', () => this.store.appendTaskEvent(task.taskId, {
+        type: 'task_end', ...task.metadata, taskId: task.taskId, sessionId: task.sessionId, executor: this.executor,
+        ...(task.cancellation ? { cancellation: task.cancellation } : {}),
+        ...(finalizeErrors.length ? { finalizeErrors: [...finalizeErrors] } : {}),
+        status: task.status,
+        stopReason: task.stopReason,
+        error: task.error,
+        durationSeconds: task.durationSeconds,
+        usage: task.usage,
+        toolCallCount: task.toolOrder.length,
+        ...(task.worktree ? { worktree: task.worktree } : {}),
+      }));
+
+      if (finalizeErrors.length) task.finalizeErrors = [...finalizeErrors];
+      safeStep('write_result', () => {
+        this.store.writeResult(task.taskId, this.#formatTaskDetail(task));
+        task.resultPersisted = true;
+      });
+      if (finalizeErrors.length) task.finalizeErrors = [...finalizeErrors];
+      safeStep('write_snapshot', () => this.#writeSnapshotNow());
     } finally {
-      try { this.#writeSnapshotNow(); } finally {
-        task.resolveDone(task);
+      task.resolveDone(task);
+      try {
         this.#pruneFinishedTasks();
+      } catch (err) {
+        console.error(`[finishTask:${task.taskId}] prune_finished_tasks: ${err?.message || String(err)}`);
       }
     }
   }
@@ -1552,6 +1578,7 @@ export class DeepSeekOrchestrator {
       status: task.status,
       stopReason: task.stopReason,
       error: task.error,
+      ...(task.finalizeErrors?.length ? { finalizeErrors: task.finalizeErrors } : {}),
       startedAt: task.startedAt,
       finishedAt: task.finishedAt,
       durationSeconds,

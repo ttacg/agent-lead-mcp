@@ -40,10 +40,19 @@ export function hasNtfsAds(rawPath) {
   return process.platform === 'win32' && rawPath.replace(/^[a-zA-Z]:/, '').includes(':');
 }
 
-/** 判断两个文件是否仅为 UTF-8 文本的 CRLF/LF 换行符差异（含 NUL 字节按二进制处理）。 */
+/** 判断两个文件是否仅为文本的 CRLF/LF 换行符差异（纯字节级比对，含 NUL 字节按二进制处理）。 */
 function isTextEolEquivalent(bufA, bufB) {
   if (bufA.includes(0) || bufB.includes(0)) return false;
-  return bufA.toString('utf8').replace(/\r\n/g, '\n') === bufB.toString('utf8').replace(/\r\n/g, '\n');
+  let i = 0;
+  let j = 0;
+  while (i < bufA.length || j < bufB.length) {
+    if (i + 1 < bufA.length && bufA[i] === 0x0d && bufA[i + 1] === 0x0a) i++;
+    if (j + 1 < bufB.length && bufB[j] === 0x0d && bufB[j + 1] === 0x0a) j++;
+    if (i >= bufA.length || j >= bufB.length || bufA[i] !== bufB[j]) return false;
+    i++;
+    j++;
+  }
+  return true;
 }
 
 /** 源文件与工作树副本共用词法、物理边界检查和二进制摘要算法。 */

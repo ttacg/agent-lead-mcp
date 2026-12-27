@@ -373,6 +373,7 @@ async function handleMessage(msg) {
                 error: toolError?.message || String(toolError),
                 code: toolError?.code || 'TOOL_EXECUTION_ERROR',
                 ...(toolError?.conflict ? { conflict: toolError.conflict } : {}),
+                ...(toolError?.protectionReasons ? { protectionReasons: toolError.protectionReasons } : {}),
               }),
             },
           ],

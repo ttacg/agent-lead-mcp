@@ -210,7 +210,7 @@ codex_task_run({
 })
 ```
 
-5. **Clean up temporary worktrees safely after verification passes** — `orch_worktree` verifies `mergeState` against the original `baseBranch` (e.g., `main`), so merge back into `baseBranch` before running non-forced cleanup. Preview with `dry_run: true` first, then remove both worktrees and their merged branches (do **not** pass `cwd` or `inspect` to `cleanup`):
+5. **Clean up temporary worktrees safely after verification passes** — `orch_worktree` verifies `mergeState` against the original `baseBranch` (e.g., `main`), so merge back into `baseBranch` before cleanup (`force: true` only skips dirty/untracked file checks and still refuses `UNMERGED_COMMITS`). Preview with `dry_run: true` first, then remove both worktrees and their merged branches (do **not** pass `cwd` or `inspect` to `cleanup`):
 
 ```jsonc
 // Preview first

@@ -210,7 +210,7 @@ codex_task_run({
 })
 ```
 
-5. **验收通过后安全清理临时 worktree** — `orch_worktree` 按原 `baseBranch`（如 `main`）校验 `mergeState`，因此非强制清理前需先合回 `baseBranch`。先用 `dry_run: true` 预检，确认安全后再传 `delete_branch: true` 删除工作树与已合并分支（注意：`cleanup` 不支持传 `cwd` 或 `inspect`）：
+5. **验收通过后安全清理临时 worktree** — `orch_worktree` 按原 `baseBranch`（如 `main`）校验 `mergeState`，因此清理前需先合回 `baseBranch`（`force: true` 仅跳过脏文件/未跟踪文件检查，仍不会绕过 `UNMERGED_COMMITS` 保护）。先用 `dry_run: true` 预检，确认安全后再传 `delete_branch: true` 删除工作树与已合并分支（注意：`cleanup` 不支持传 `cwd` 或 `inspect`）：
 
 ```jsonc
 // 先预检
