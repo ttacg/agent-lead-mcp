@@ -1208,6 +1208,11 @@ export class DeepSeekOrchestrator {
           if (filePath) task.editedFiles.add(filePath);
         }
       }
+      if (update.kind === 'edit' && Array.isArray(update.locations)) {
+        for (const loc of update.locations) {
+          if (typeof loc?.path === 'string' && loc.path) task.editedFiles.add(loc.path);
+        }
+      }
       const record = {
         toolCallId: callId,
         title: update.title || 'unknown',
@@ -1231,9 +1236,15 @@ export class DeepSeekOrchestrator {
       const callId = update.toolCallId;
       const existing = callId ? task.toolCalls.get(callId) : null;
       const status = update.status || existing?.status || 'completed';
+      const effectiveKind = update.kind || existing?.kind;
       if (Array.isArray(update.changedPaths)) {
         for (const filePath of update.changedPaths) {
           if (filePath) task.editedFiles.add(filePath);
+        }
+      }
+      if (effectiveKind === 'edit' && Array.isArray(update.locations)) {
+        for (const loc of update.locations) {
+          if (typeof loc?.path === 'string' && loc.path) task.editedFiles.add(loc.path);
         }
       }
       const contentText = Array.isArray(update.content)
@@ -1243,6 +1254,7 @@ export class DeepSeekOrchestrator {
             .join('\n')
         : '';
       if (existing) {
+        if (update.kind) existing.kind = update.kind;
         existing.status = status;
         existing.finishedAt = task.lastEventAt;
         if (contentText) {

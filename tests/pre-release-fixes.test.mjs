@@ -615,3 +615,69 @@ test('P3-2: ctl log 输出 assistant_final，ctl watch 错误任务 ID 退出而
   assert.equal(watchMissing.status, 1);
   assert.match(watchMissing.stderr, /未找到 codex 任务记录/);
 });
+
+test('P3-4: OpenCode edit 工具通过 locations 上报的路径计入 editedFiles，read 工具不误计', async (t) => {
+  const root = makeTempDir(t, 'alm-pr-oc-loc-');
+  const cwd = path.join(root, 'repo');
+  fs.mkdirSync(cwd, { recursive: true });
+  let capturedHooks;
+  const orch = new DeepSeekOrchestrator({
+    executor: 'opencode',
+    openCode: true,
+    stateDir: path.join(root, 'state'),
+    clientFactory: (hooks) => {
+      capturedHooks = hooks;
+      return {
+        start: async () => {},
+        stop: async () => {},
+        isAlive: () => true,
+        initialized: true,
+        async request(method, params) {
+          if (method === 'session/new') return { sessionId: 'oc-loc-1', configOptions: [] };
+          if (method === 'session/prompt') {
+            capturedHooks.onSessionUpdate({
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'read-1',
+                title: 'read',
+                kind: 'read',
+                status: 'in_progress',
+                locations: [{ path: '/repo/read.txt' }],
+              },
+            });
+            capturedHooks.onSessionUpdate({
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'tool_call',
+                toolCallId: 'edit-1',
+                title: 'write',
+                kind: 'edit',
+                status: 'pending',
+                locations: [],
+              },
+            });
+            capturedHooks.onSessionUpdate({
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: 'tool_call_update',
+                toolCallId: 'edit-1',
+                kind: 'edit',
+                status: 'completed',
+                locations: [{ path: '/repo/edited.txt' }],
+              },
+            });
+            return { stopReason: 'end_turn' };
+          }
+          return {};
+        },
+        notify: () => {},
+      };
+    },
+  });
+  trackShutdown(t, () => orch.shutdown());
+
+  const res = await orch.runTask({ cwd, prompt: 'edit a file' });
+  assert.equal(res.status, 'completed');
+  assert.deepEqual(res.toolCallSummary.editedFiles, ['/repo/edited.txt']);
+});

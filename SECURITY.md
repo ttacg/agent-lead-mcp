@@ -11,7 +11,7 @@
 
 2. **OpenCode ACP Read-Only Mode (`access: "read"`)**
    - `access: "read"` acquires a cross-process shared read lock and prepends an advisory read-only prompt instruction. It is **not** an OS-level read-only sandbox. Use Codex with `sandbox: "read-only"` when strict sandbox enforcement is required.
-   - Interactive `session/request_permission` callbacks from OpenCode are **denied by default** (not auto-allowed). Legacy DSH `access: "read"` tasks likewise prepend the advisory read-only prompt and deny extra permission requests even under `DSH_PERMISSION_MODE=danger-full-access`.
+   - OpenCode inherits your local OpenCode configuration and tool permission rules; only interactive `session/request_permission` callbacks (when triggered by local `ask` rules) are denied by default because the MCP server runs unattended. Legacy DSH `access: "read"` tasks likewise prepend the advisory read-only prompt and deny extra permission requests even under `DSH_PERMISSION_MODE=danger-full-access`.
 
 3. **Desktop Automation (`desktop: true`)**
    - Launches an isolated process holding a global desktop lock (`locks/desktop/`). Only dispatch trusted, authorized UI actions. Never ask agents to bypass CAPTCHAs, 2FA, or authorization prompts.

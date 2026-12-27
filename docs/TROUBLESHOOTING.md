@@ -2,7 +2,7 @@
 
 ## 1. Environment Quick Check
 
-Always start by running the offline read-only diagnostic:
+Always start by running the offline environment diagnostic:
 
 ```bash
 npm run doctor
@@ -32,6 +32,7 @@ npm run doctor -- --json
 - **Hard-link preflight failure**: `atomic-json.mjs` uses `fs.linkSync` for exclusive lock/metadata publication. Move `AGENT_LEAD_STATE_DIR` to a local filesystem that supports hard links (avoid restricted network shares or synced folders).
 - **`WORKSPACE_BUSY` / `DESKTOP_BUSY`**: Call `orch_status` or `node src/ctl.mjs --codex status` to inspect active locks. If a process crashed, dead PID leases are reclaimed automatically on the next acquire.
 - **Dirty worktree protected from cleanup**: Use `orch_worktree(action="list", inspect=true)` or `node src/ctl.mjs worktree list --inspect --json` to view `protectionReasons`.
+- **Windows `Permission denied` during immediate worktree cleanup**: A long-lived agent process (such as Codex App Server) may still hold a directory handle to a recently finished worktree on Windows. Close the session first (`codex_session(action="close", session_id=...)`) or wait until the background runtime releases handles before running `orch_worktree(action="cleanup", ...)`.
 
 ## 4. Windows Proxy & TLS Notes
 

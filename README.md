@@ -166,7 +166,7 @@ Be aware of the exact guarantees enforced by the code (details in [SECURITY.md](
 | Codex `sandbox: "read-only"` | Explicitly requests `readOnly` sandbox and acquires a shared read lock. |
 | Codex `sandbox: "workspace-write"` | Explicitly requests `workspaceWrite` scoped to `cwd` (plus validated `writable_roots`). `network_access` and `writable_roots` reset on each turn. |
 | OpenCode `access: "read"` | Acquires a shared read lock and prepends an **advisory** read-only prompt instruction. **Not** an OS-level sandbox. Forbidden with `isolation: "worktree"`. |
-| OpenCode interactive permissions | `session/request_permission` callbacks are **denied by default** (not auto-allowed). |
+| OpenCode default (`access` omitted / `"write"`) | Inherits your local OpenCode model, effort, and native tool permission rules. Only interactive `session/request_permission` callbacks (triggered by your local `ask` rules) are denied by default because the MCP server runs unattended. |
 | Legacy DSH `access: "read"` | Acquires a shared read lock, prepends the advisory read-only prompt instruction, and denies extra permission requests even under `DSH_PERMISSION_MODE=danger-full-access`. |
 | `desktop: true` | Runs in a dedicated Codex process holding the global `locks/desktop/` lock. Non-desktop tasks disable `computer_use`, bundled computer-use plugins, and `cua_repl`. |
 

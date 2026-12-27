@@ -166,7 +166,7 @@ orch_tasks_wait({
 | Codex `sandbox: "read-only"` | 显式请求 `readOnly` 沙箱并获取共享读锁。 |
 | Codex `sandbox: "workspace-write"` | 显式请求限于 `cwd`（及经校验的 `writable_roots`）的写入策略；`network_access` 与额外写目录每轮重置。 |
 | OpenCode `access: "read"` | 获取共享读锁并注入**协作级**只读提示约束。**不是** OS 级只读沙箱；禁与 `isolation: "worktree"` 混用。 |
-| OpenCode 交互式权限请求 | `session/request_permission` 回调**默认一律拒绝**（不自动放行）。 |
+| OpenCode 默认模式（省略 `access` 或 `"write"`） | 完整继承你本机的 OpenCode 模型、推理强度与原生工具权限规则；仅当本机规则触发需人工确认的交互式 `session/request_permission` 回调时，因后台无人值守默认不自动审批（返回取消），本机已放行的常规工作区操作不受限制。 |
 | 旧版 DSH `access: "read"` | 获取共享读锁、注入协作级只读提示，并在 `DSH_PERMISSION_MODE=danger-full-access` 下仍拒绝额外权限申请。 |
 | `desktop: true` | 启动专属 Codex 进程并持有全局 `locks/desktop/` 互斥锁；非桌面任务禁用 `computer_use`、对应捆绑插件与 `cua_repl`。 |
 
