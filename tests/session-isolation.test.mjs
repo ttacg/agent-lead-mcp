@@ -255,6 +255,24 @@ test('supportsCodexLogDir: 探测新旧版本与异常降级，并缓存结果',
 
   assert.equal(supportsCodexLogDir({ executable: 'codex-missing', execFileSync: mockExec, cache }), false);
   assert.equal(calls, 3);
+
+  // 冷启动偶发超时不写入负面缓存，恢复后应重新探测并命中支持
+  let flaked = false;
+  const flakyExec = () => {
+    calls += 1;
+    if (!flaked) {
+      flaked = true;
+      const err = new Error('timed out');
+      err.code = 'ETIMEDOUT';
+      throw err;
+    }
+    return 'Options:\n  --log-dir <DIR>\n';
+  };
+  assert.equal(supportsCodexLogDir({ executable: 'codex-flaky', execFileSync: flakyExec, cache }), false);
+  assert.equal(cache.has('codex-flaky'), false);
+  assert.equal(supportsCodexLogDir({ executable: 'codex-flaky', execFileSync: flakyExec, cache }), true);
+  assert.equal(cache.get('codex-flaky'), true);
+  assert.equal(calls, 5);
 });
 
 test('CodexClient.start: 自动探测老版本降级省略 --log-dir，新版本保留 --log-dir', async (t) => {

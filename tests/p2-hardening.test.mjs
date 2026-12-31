@@ -42,6 +42,30 @@ test('P2-01 状态查询超时后拒绝派发、巡检和强制清理', t => {
   assert.match(limited.inspect(meta).error, /超时/);
   assert.throws(() => limited.cleanup({ taskId: meta.taskId, force: true }), /超时/);
   assert.ok(fs.existsSync(meta.worktreeRoot) && manager.get(meta.taskId));
+
+  // 验证普通命令默认 60s、重型 worktree add/remove 默认 180s，且支持环境变量覆盖
+  const seen = [];
+  const spy = (args, _raw, opts) => {
+    seen.push({ args, timeout: opts.timeout });
+    return '';
+  };
+  const inspected = new WorktreeManager(manager.worktreesDir, manager.locks, spy);
+  const prevEnv = process.env.AGENT_LEAD_GIT_TIMEOUT_MS;
+  delete process.env.AGENT_LEAD_GIT_TIMEOUT_MS;
+  try {
+    inspected._runGit(['status']);
+    inspected._runGit(['worktree', 'add', 'x', 'HEAD']);
+    inspected._runGit(['worktree', 'remove', 'x']);
+    assert.deepEqual(seen.map((s) => s.timeout), [60_000, 180_000, 180_000]);
+
+    process.env.AGENT_LEAD_GIT_TIMEOUT_MS = '90000';
+    inspected._runGit(['status']);
+    inspected._runGit(['worktree', 'remove', 'x']);
+    assert.deepEqual(seen.slice(-2).map((s) => s.timeout), [90_000, 180_000]);
+  } finally {
+    if (prevEnv === undefined) delete process.env.AGENT_LEAD_GIT_TIMEOUT_MS;
+    else process.env.AGENT_LEAD_GIT_TIMEOUT_MS = prevEnv;
+  }
 });
 
 test('P2-02 实例标识在进程内稳定，旧锁仍参与互斥', t => {

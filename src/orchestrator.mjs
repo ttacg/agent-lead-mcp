@@ -30,7 +30,7 @@ import {
 
 const DEFAULT_WAIT_SECONDS = 60;
 const MAX_WAIT_SECONDS = 120;
-const DEFAULT_TIMEOUT_SECONDS = 600;
+const DEFAULT_TIMEOUT_SECONDS = 900;
 // 默认留空表示尊重模型/Provider 默认推理强度，不对委派任务强行覆盖为 high；
 // 主控可按任务复杂度显式传入 reasoning_effort。
 const DEFAULT_REASONING_EFFORT = process.env.DSH_DEFAULT_REASONING_EFFORT ?? '';
@@ -1491,7 +1491,7 @@ export class DeepSeekOrchestrator {
         existing.status = status;
         existing.finishedAt = task.lastEventAt;
         if (contentText) {
-          existing.outputPreview = contentText.slice(0, 400);
+          existing.outputPreview = status === 'failed' ? contentText.slice(-1500) : contentText.slice(0, 1500);
         }
       }
       this.store.appendTaskEvent(task.taskId, {
@@ -1499,7 +1499,7 @@ export class DeepSeekOrchestrator {
         toolCallId: callId,
         title: existing?.title || 'unknown',
         status,
-        outputPreview: contentText.slice(0, 800),
+        outputPreview: status === 'failed' ? contentText.slice(-1500) : contentText.slice(0, 1500),
       });
     } else if (kind === 'usage_update') {
       task.usage = {
@@ -1688,7 +1688,7 @@ export class DeepSeekOrchestrator {
         at: new Date().toISOString(), failures: (this.snapshotError?.failures || 0) + 1,
       };
       console.error(this.snapshotError);
-      if (!this.shuttingDown && !this.snapshotRetryTimer && this.snapshotRetryCount < 3) {
+      if (!this.shuttingDown && !this.snapshotRetryTimer && this.snapshotRetryCount < 5) {
         this.snapshotRetryTimer = setTimeout(() => {
           this.snapshotRetryTimer = null;
           this.#writeSnapshotSafe('retry');

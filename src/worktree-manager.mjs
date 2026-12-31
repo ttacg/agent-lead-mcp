@@ -18,11 +18,32 @@ import { isWithinDirectory, pathKey } from './context-files.mjs';
 import { resolveWorktreeGcEnabled } from './config.mjs';
 
 const TASK_ID_RE = /^task-[\da-f-]+$/i;
+const DEFAULT_GIT_TIMEOUT_MS = 60_000;
+const DEFAULT_GIT_HEAVY_TIMEOUT_MS = 180_000;
+
+/** 判断是否为耗时较长的 worktree add / remove 磁盘操作。 */
+function isHeavyGitCommand(args) {
+  const idx = Array.isArray(args) ? args.indexOf('worktree') : -1;
+  return idx >= 0 && ['add', 'remove'].includes(args[idx + 1]);
+}
+
+/** 解析单条 Git 命令生效的超时时间（支持显式参数与 AGENT_LEAD_GIT_TIMEOUT_MS 覆盖）。 */
+function resolveGitTimeoutMs(args, gitOptions = {}, env = process.env) {
+  if (Number.isInteger(gitOptions.timeout) && gitOptions.timeout > 0) return gitOptions.timeout;
+  const rawEnv = env?.AGENT_LEAD_GIT_TIMEOUT_MS;
+  const envTimeout = /^\d+$/.test(String(rawEnv || '').trim()) ? Number(rawEnv) : null;
+  const baseTimeout = envTimeout && Number.isSafeInteger(envTimeout) && envTimeout > 0
+    ? envTimeout
+    : DEFAULT_GIT_TIMEOUT_MS;
+  return isHeavyGitCommand(args) ? Math.max(baseTimeout, DEFAULT_GIT_HEAVY_TIMEOUT_MS) : baseTimeout;
+}
 
 /**
  * 限制同步 Git 命令的等待时间与输出大小，原始模式保留分隔符。
  */
-function runGit(args, raw = false, { timeout = 30_000, maxBuffer = 16 * 1024 * 1024 } = {}) {
+function runGit(args, raw = false, options = {}) {
+  const timeout = resolveGitTimeoutMs(args, options);
+  const maxBuffer = options.maxBuffer ?? 16 * 1024 * 1024;
   const result = execFileSync('git', args, {
     encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], timeout, maxBuffer,
   });
@@ -67,11 +88,12 @@ export class WorktreeManager {
   constructor(worktreesDir, locks = new WorkspaceLockManager(path.resolve(worktreesDir, '../locks')), gitRunner = runGit, gitOptions = {}) {
     this.locks = locks;
     this._runGit = (args, raw = false) => {
+      const effectiveTimeout = resolveGitTimeoutMs(args, gitOptions);
       try {
-        return gitRunner(args, raw, gitOptions);
+        return gitRunner(args, raw, { ...gitOptions, timeout: effectiveTimeout });
       } catch (err) {
         if (err.code !== 'ETIMEDOUT') throw err;
-        const message = 'Git 命令超时（' + (gitOptions.timeout ?? 30_000) + ' ms）：' + err.message;
+        const message = 'Git 命令超时（' + effectiveTimeout + ' ms）：' + err.message;
         throw Object.assign(new Error(message, { cause: err }), { code: err.code });
       }
     };
@@ -309,7 +331,7 @@ export class WorktreeManager {
     const lastUsedAt = finished ? task.finishedAt : task.startedAt;
     const gate = new DatabaseSync(this.worktreesDir + '.usage.sqlite');
     try {
-      gate.exec('PRAGMA busy_timeout=3000; BEGIN IMMEDIATE');
+      gate.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
       const m = readCurrent();
       const completing = finished && m.lastTaskId === task.taskId && m.lastTaskStatus === 'running';
       if (m.schemaVersion === 1 && m.worktreeId === id &&

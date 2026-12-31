@@ -110,7 +110,7 @@ export class WorkspaceLockManager {
   }
 
   #gate(fn) {
-    const gate = new DatabaseSync(path.join(this.lockDir, 'acquire.sqlite'), { timeout: 3000 });
+    const gate = new DatabaseSync(path.join(this.lockDir, 'acquire.sqlite'), { timeout: 5000 });
     try {
       gate.exec('CREATE TABLE IF NOT EXISTS lease_mutex (id INTEGER); BEGIN IMMEDIATE');
       const lease = fn();

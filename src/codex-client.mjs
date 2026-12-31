@@ -39,19 +39,22 @@ export function supportsCodexLogDir({
   if (!executable || typeof executable !== 'string') return false;
   if (cache.has(executable)) return cache.get(executable);
   let supported = false;
+  let timedOut = false;
   try {
     const out = execFileSync(executable, ['app-server', '--help'], {
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 3000,
+      timeout: 10_000,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     supported = /(^|\s)--log-dir(\s|=|$)/m.test(String(out || ''));
   } catch (err) {
+    timedOut = err?.code === 'ETIMEDOUT';
     const combined = `${String(err?.stdout || '')}\n${String(err?.stderr || '')}`;
     supported = /(^|\s)--log-dir(\s|=|$)/m.test(combined);
   }
-  cache.set(executable, supported);
+  // 冷启动超时不写入负面缓存，避免后续调用误判老版本。
+  if (!timedOut || supported) cache.set(executable, supported);
   return supported;
 }
 export function featureArgs({ desktop = false, subagents = false }) {
@@ -641,8 +644,8 @@ export class CodexClient {
       const status = item.status === 'failed' || exitFailed ? 'failed' : (item.status || 'completed');
       const outputText = item.error?.message
         || fileSummary
-        || item.aggregatedOutput?.slice(-800)
-        || mcpText?.slice(0, 800)
+        || item.aggregatedOutput?.slice(-1500)
+        || mcpText?.slice(-1500)
         || (exitFailed ? `exitCode=${item.exitCode}` : '');
       emit('tool_call_update', {
         toolCallId: item.id,

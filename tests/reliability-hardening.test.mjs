@@ -74,10 +74,10 @@ test('后台快照失败可见、退避有界，恢复后清除告警', async t 
   assert.equal(warning.code, 'SNAPSHOT_WRITE_FAILED');
   assert.equal(warning.message, 'disk full');
   assert.equal(orch.getStatusSnapshot().alive, true);
-  for (const ms of [250, 500, 1000, 5000]) t.mock.timers.tick(ms);
-  assert.equal(write.mock.callCount(), 4);
-  assert.equal(log.mock.callCount(), 4);
-  assert.equal(orch.snapshotError.failures, 4);
+  for (const ms of [250, 500, 1000, 2000, 4000, 5000]) t.mock.timers.tick(ms);
+  assert.equal(write.mock.callCount(), 6);
+  assert.equal(log.mock.callCount(), 6);
+  assert.equal(orch.snapshotError.failures, 6);
   write.mock.restore();
   clients[0].onSessionUpdate(update);
   t.mock.timers.tick(800);

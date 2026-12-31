@@ -1,4 +1,4 @@
-const MAX_INLINE_RESPONSE_CHARS = 16000;
+const MAX_INLINE_RESPONSE_CHARS = 32_000;
 const MAX_RUNNING_RESPONSE_CHARS = 1500;
 const MAX_BUFFER_CHARS = 512_000;
 const MAX_TOOL_CALLS = 500;
@@ -126,7 +126,7 @@ export function formatTaskDetail(task, executor, session) {
     : truncateText(rawFinal, MAX_INLINE_RESPONSE_CHARS);
   const responseTruncated = isRunning
     ? rawFinal.length > MAX_RUNNING_RESPONSE_CHARS
-    : rawFinal.length > MAX_INLINE_RESPONSE_CHARS;
+    : rawFinal.length > MAX_INLINE_RESPONSE_CHARS || Boolean(task.responseBufferTruncated);
 
   const toolCalls = task.toolOrder.map((id) => {
     const c = task.toolCalls.get(id);

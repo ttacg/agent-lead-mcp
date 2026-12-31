@@ -53,7 +53,7 @@ export class DshAcpClient {
     this.initialized = false;
     this.serverInfo = null;
     this.closing = false;
-    this.initTimeoutMs = options.initTimeoutMs ?? 30000;
+    this.initTimeoutMs = options.initTimeoutMs ?? 60_000;
   }
 
   /** 是否已启动且进程存活 */
