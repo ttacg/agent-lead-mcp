@@ -27,7 +27,7 @@ import {
   resolveSandboxProxy,
   resolveStateDir,
 } from '../src/config.mjs';
-import { resolveCodexExecutable } from '../src/codex-client.mjs';
+import { resolveCodexExecutable, supportsCodexLogDir } from '../src/codex-client.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MIN_NODE = [22, 13, 0];
@@ -180,6 +180,7 @@ async function runDoctor() {
   try {
     const codexEphemeral = resolveCodexEphemeral(process.env);
     const codexLogDir = resolveCodexLogDir(process.env, path.join(targetState, 'codex', 'logs'));
+    const codexLogDirSupported = codexRes.ok ? supportsCodexLogDir({ executable: codexBin }) : null;
     const opencodeIsolateData = resolveOpenCodeIsolateData(process.env);
     const opencodeDataDir = opencodeIsolateData
       ? resolveOpenCodeDataDir(process.env, path.join(targetState, 'opencode'))
@@ -189,7 +190,10 @@ async function runDoctor() {
       status: 'ok',
       detail: {
         codexEphemeral,
-        codexLogDir: codexLogDir || 'native',
+        codexLogDir: codexLogDir
+          ? (codexLogDirSupported === false ? 'fallback_native (unsupported_by_cli)' : codexLogDir)
+          : 'native',
+        codexLogDirSupported,
         opencodeIsolateData,
         opencodeDataDir: opencodeDataDir || 'native',
       },

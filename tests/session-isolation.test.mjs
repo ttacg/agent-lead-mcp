@@ -10,7 +10,8 @@ import {
   resolveOpenCodeIsolateData,
 } from '../src/config.mjs';
 import { prepareOpenCodeIsolationEnv } from '../src/opencode-isolation.mjs';
-import { CodexClient } from '../src/codex-client.mjs';
+import { CodexClient, supportsCodexLogDir } from '../src/codex-client.mjs';
+import { DeepSeekOrchestrator } from '../src/orchestrator.mjs';
 
 function makeTempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -230,4 +231,143 @@ test('prepareOpenCodeIsolationEnv: 目录隔离、auth.json 同步/跳过、开�
   });
   assert.equal(resCustom.dataHome, path.join(customDir, 'data'));
   assert.equal(resCustom.stateHome, path.join(customDir, 'state'));
+});
+
+test('supportsCodexLogDir: 探测新旧版本与异常降级，并缓存结果', () => {
+  const cache = new Map();
+  let calls = 0;
+  const mockExec = (bin) => {
+    calls += 1;
+    if (bin === 'codex-new') return 'Options:\n  --log-dir <DIR>  Directory for logs\n  --listen <URL>\n';
+    if (bin === 'codex-old') return 'Options:\n  --listen <URL>\n';
+    const err = new Error('spawn ENOENT');
+    err.stderr = 'not found';
+    throw err;
+  };
+
+  assert.equal(supportsCodexLogDir({ executable: 'codex-new', execFileSync: mockExec, cache }), true);
+  assert.equal(supportsCodexLogDir({ executable: 'codex-new', execFileSync: mockExec, cache }), true);
+  assert.equal(calls, 1);
+
+  assert.equal(supportsCodexLogDir({ executable: 'codex-old', execFileSync: mockExec, cache }), false);
+  assert.equal(supportsCodexLogDir({ executable: 'codex-old', execFileSync: mockExec, cache }), false);
+  assert.equal(calls, 2);
+
+  assert.equal(supportsCodexLogDir({ executable: 'codex-missing', execFileSync: mockExec, cache }), false);
+  assert.equal(calls, 3);
+});
+
+test('CodexClient.start: 自动探测老版本降级省略 --log-dir，新版本保留 --log-dir', async (t) => {
+  const root = makeTempDir(t, 'alm-codex-logdir-probe-');
+  const oldState = path.join(root, 'old');
+  const newState = path.join(root, 'new');
+
+  const oldClient = new CodexClient({
+    stateDir: oldState,
+    executable: 'codex-old-probe-test',
+    execFileSync: () => 'Usage: codex app-server --listen <URL>',
+  });
+  let oldArgs = null;
+  oldClient.rpc.start = async () => { oldArgs = [...oldClient.rpc.args]; return {}; };
+  oldClient.rpc.notify = () => {};
+  await oldClient.start();
+  assert.equal(oldClient.logDirActive, false);
+  assert.equal(oldArgs.includes('--log-dir'), false);
+  assert.equal(oldArgs.includes('app-server'), true);
+
+  const newClient = new CodexClient({
+    stateDir: newState,
+    executable: 'codex-new-probe-test',
+    execFileSync: () => 'Usage: codex app-server --log-dir <DIR> --listen <URL>',
+  });
+  let newArgs = null;
+  newClient.rpc.start = async () => { newArgs = [...newClient.rpc.args]; return {}; };
+  newClient.rpc.notify = () => {};
+  await newClient.start();
+  assert.equal(newClient.logDirActive, true);
+  const idx = newArgs.indexOf('--log-dir');
+  assert.ok(idx > newArgs.indexOf('app-server'));
+  assert.equal(newArgs[idx + 1], path.join(newState, 'logs'));
+});
+
+test('DeepSeekOrchestrator: ephemeral 会话豁免短 TTL 回收并遵循宽上限与显式 0', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'alm-eph-evict-'));
+  const orchs = [];
+  try {
+    const dirs = ['d1', 'd2', 'd3', 'd4'].map((name) => {
+      const dir = path.join(root, name);
+      fs.mkdirSync(dir, { recursive: true });
+      return dir;
+    });
+
+    const makeOrch = ({ maxIdleSessions, maxEphemeralIdleSessions, sessionIdleTtlMs }) => {
+      let seq = 0;
+      const closed = [];
+      const orch = new DeepSeekOrchestrator({
+        stateDir: path.join(root, `state-${Math.random().toString(36).slice(2)}`),
+        executor: 'codex',
+        maxIdleSessions,
+        maxEphemeralIdleSessions,
+        sessionIdleTtlMs,
+        idleSweepIntervalMs: 0,
+        clientFactory: () => ({
+          start: async () => {},
+          stop: async () => {},
+          isAlive: () => true,
+          initialized: true,
+          notify: () => {},
+          request: async (method, params) => {
+            if (method === 'session/new') {
+              seq += 1;
+              return {
+                sessionId: `ses-${seq}`,
+                ephemeral: params.ephemeralMode ?? true,
+                configOptions: [{ id: 'model', currentValue: 'test-model' }],
+              };
+            }
+            if (method === 'session/close') {
+              closed.push(params.sessionId);
+              return {};
+            }
+            return {};
+          },
+        }),
+      });
+      orchs.push(orch);
+      return { orch, closed };
+    };
+
+    // A. 短 TTL 下：ephemeral 豁免 TTL，durable 正常被回收
+    const a = makeOrch({ maxIdleSessions: 1, maxEphemeralIdleSessions: 2, sessionIdleTtlMs: 1000 });
+    const eph1 = await a.orch.openSession({ cwd: dirs[0] });
+    const dur1 = await a.orch.openSession({ cwd: dirs[1] });
+    a.orch.sessions.get(dur1.sessionId).ephemeral = false;
+    const twoHoursAgo = new Date(Date.now() - 2 * 3600_000).toISOString();
+    a.orch.sessions.get(eph1.sessionId).lastUsedAt = twoHoursAgo;
+    a.orch.sessions.get(dur1.sessionId).lastUsedAt = twoHoursAgo;
+    // 触发一次新会话间接驱动回收，并等待 evictPromise 落定
+    const eph2 = await a.orch.openSession({ cwd: dirs[2] });
+    await a.orch.evictPromise;
+    assert.equal(a.closed.includes(dur1.sessionId), true);
+    assert.equal(a.closed.includes(eph1.sessionId), false);
+    assert.equal(a.orch.sessions.has(eph1.sessionId), true);
+    assert.equal(a.orch.sessions.has(eph2.sessionId), true);
+
+    // 第 3 个 ephemeral 超出宽上限 2 -> 仅淘汰最老的 eph1
+    const eph3 = await a.orch.openSession({ cwd: dirs[3] });
+    await a.orch.evictPromise;
+    assert.equal(a.closed.includes(eph1.sessionId), true);
+    assert.equal(a.orch.sessions.has(eph2.sessionId), true);
+    assert.equal(a.orch.sessions.has(eph3.sessionId), true);
+
+    // B. 显式 maxIdleSessions=0 仍立刻回收 ephemeral 闲置会话
+    const b = makeOrch({ maxIdleSessions: 0, maxEphemeralIdleSessions: 2, sessionIdleTtlMs: 60_000 });
+    const zeroEph = await b.orch.openSession({ cwd: dirs[0] });
+    await b.orch.evictPromise;
+    assert.equal(b.closed.includes(zeroEph.sessionId), true);
+    assert.equal(b.orch.sessions.size, 0);
+  } finally {
+    await Promise.all(orchs.map((o) => o.shutdown()));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

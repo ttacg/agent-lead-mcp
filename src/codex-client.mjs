@@ -18,6 +18,41 @@ const CONTROL_RPC_TIMEOUT_MS = 30_000;
 // Opening another thread can queue behind native startup while a turn runs.
 // Keep cancellation and other controls on their shorter deadline.
 const THREAD_OPEN_TIMEOUT_MS = 90_000;
+const logDirSupportCache = new Map();
+const logDirWarnedExecutables = new Set();
+
+/**
+ * 探测指定 Codex CLI 的 `app-server` 子命令是否支持 `--log-dir`（结果按 executable 缓存）。
+ * 老版本 Codex 不支持该参数时安全降级为 `false`，避免启动报错。
+ * @param {object} options
+ * @param {string} options.executable Codex 可执行文件路径或命令名
+ * @param {typeof defaultExecFileSync} [options.execFileSync] 可注入执行函数（用于单测）
+ * @param {Map<string, boolean>} [options.cache] 缓存容器
+ * @returns {boolean}
+ */
+export function supportsCodexLogDir({
+  executable,
+  execFileSync = defaultExecFileSync,
+  cache = logDirSupportCache,
+} = {}) {
+  if (!executable || typeof executable !== 'string') return false;
+  if (cache.has(executable)) return cache.get(executable);
+  let supported = false;
+  try {
+    const out = execFileSync(executable, ['app-server', '--help'], {
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    supported = /(^|\s)--log-dir(\s|=|$)/m.test(String(out || ''));
+  } catch (err) {
+    const combined = `${String(err?.stdout || '')}\n${String(err?.stderr || '')}`;
+    supported = /(^|\s)--log-dir(\s|=|$)/m.test(combined);
+  }
+  cache.set(executable, supported);
+  return supported;
+}
 export function featureArgs({ desktop = false, subagents = false }) {
   const args = subagents ? ['--enable', 'multi_agent', '--enable', 'multi_agent_v2'] : [];
   if (desktop) return [...args, '--enable', 'computer_use'];
@@ -138,28 +173,26 @@ export class CodexClient {
     desktopDrainTimeoutMs = 5000,
     ephemeral = resolveCodexEphemeral(process.env),
     logDir = resolveCodexLogDir(process.env, path.join(stateDir, 'logs')),
+    execFileSync = defaultExecFileSync,
+    supportsLogDir = null,
   }) {
     this.profile = { desktop, subagents };
     this.desktopDrainTimeoutMs = desktopDrainTimeoutMs;
     this.ephemeral = Boolean(ephemeral);
     this.logDir = logDir || null;
+    this.execFileSync = execFileSync;
+    this.supportsLogDirOverride = supportsLogDir;
+    this.logDirActive = Boolean(this.logDir && supportsLogDir !== false);
     this.threadDir = path.join(stateDir, 'threads');
     fs.mkdirSync(this.threadDir, { recursive: true });
-    if (this.logDir) fs.mkdirSync(this.logDir, { recursive: true });
+    if (this.logDirActive) fs.mkdirSync(this.logDir, { recursive: true });
     this.threads = new Map();
     this.turns = new Map();
     this.catalogPromise = null;
     this.onSessionUpdate = onSessionUpdate;
     this.rpc = new DshAcpClient({
       executable: resolveCodexExecutable({ executable }),
-      args: [
-        ...sandboxProxyArgs(),
-        ...featureArgs(this.profile),
-        'app-server',
-        ...(this.logDir ? ['--log-dir', this.logDir] : []),
-        '--listen',
-        'stdio://',
-      ],
+      args: this.#buildArgs(this.logDirActive),
       env: { ELECTRON_RUN_AS_NODE: null, CODEX_WINDOWS_REGISTERED_CORE: null, WORKFLOW_CODEX_DELEGATE: '1' },
       label: 'Codex app-server',
       protocolEnvelope: {},
@@ -177,6 +210,18 @@ export class CodexClient {
     });
   }
 
+  /** 构造 codex app-server 启动参数（--log-dir 必须位于 app-server 子命令之后）。 */
+  #buildArgs(includeLogDir) {
+    return [
+      ...sandboxProxyArgs(),
+      ...featureArgs(this.profile),
+      'app-server',
+      ...(includeLogDir && this.logDir ? ['--log-dir', this.logDir] : []),
+      '--listen',
+      'stdio://',
+    ];
+  }
+
   isAlive() { return this.rpc.isAlive(); }
   get initialized() { return this.rpc.initialized; }
   stop(ms) {
@@ -185,6 +230,19 @@ export class CodexClient {
   }
 
   async start() {
+    if (this.logDir) {
+      const supported = this.supportsLogDirOverride !== null
+        ? Boolean(this.supportsLogDirOverride)
+        : supportsCodexLogDir({ executable: this.rpc.executable, execFileSync: this.execFileSync });
+      this.logDirActive = supported;
+      if (supported) {
+        fs.mkdirSync(this.logDir, { recursive: true });
+      } else if (!logDirWarnedExecutables.has(this.rpc.executable)) {
+        logDirWarnedExecutables.add(this.rpc.executable);
+        console.error('[codex] 当前 Codex CLI 不支持 --log-dir，已自动降级为默认日志位置。');
+      }
+      this.rpc.args = this.#buildArgs(this.logDirActive);
+    }
     const server = await this.rpc.start();
     this.rpc.notify('initialized');
     return server;
@@ -304,7 +362,7 @@ export class CodexClient {
 
   #options(record) {
     const model = this.catalog.find((entry) => entry.id === record.model || entry.model === record.model);
-    return { sessionId: record.sessionId, configOptions: [
+    return { sessionId: record.sessionId, ephemeral: Boolean(record.ephemeral), configOptions: [
       { id: 'model', currentValue: record.model, options: this.catalog.filter((entry) => !entry.hidden).map((entry) => entry.model) },
       { id: 'reasoning_effort', currentValue: record.reasoningEffort,
         options: ['', ...(model?.supportedReasoningEfforts || []).map((entry) => entry.reasoningEffort)] },

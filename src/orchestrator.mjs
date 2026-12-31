@@ -41,6 +41,7 @@ const EXTERNAL_CANCEL_POLL_MS = 1000;
 const DEFAULT_CONTROL_TIMEOUT_MS = 30_000;
 const DEFAULT_SESSION_OPEN_TIMEOUT_MS = 90_000;
 const MAX_RETAINED_FINISHED_TASKS = 50;
+const MAX_EPHEMERAL_IDLE_SESSIONS = 32;
 
 /** 校验并钳制数值参数，防止 NaN / Infinity 静默越界 */
 function clampNumber(value, fallback, min, max, name) {
@@ -116,10 +117,14 @@ export class DeepSeekOrchestrator {
     this.sessionOpenTimeoutMs = options.sessionOpenTimeoutMs ?? DEFAULT_SESSION_OPEN_TIMEOUT_MS;
     this.maxRetainedFinishedTasks = options.maxRetainedFinishedTasks ?? MAX_RETAINED_FINISHED_TASKS;
     this.maxIdleSessions = options.maxIdleSessions ?? resolveMaxIdleSessions(process.env);
+    this.maxEphemeralIdleSessions = options.maxEphemeralIdleSessions ?? MAX_EPHEMERAL_IDLE_SESSIONS;
     this.sessionIdleTtlMs = options.sessionIdleTtlMs ?? resolveSessionIdleTtlMs(process.env);
     this.idleSweepIntervalMs = options.idleSweepIntervalMs ?? 60_000;
     if (!Number.isInteger(this.maxIdleSessions) || this.maxIdleSessions < 0) {
       throw new Error(`maxIdleSessions 必须是非负整数，当前值：${this.maxIdleSessions}`);
+    }
+    if (!Number.isInteger(this.maxEphemeralIdleSessions) || this.maxEphemeralIdleSessions < 0) {
+      throw new Error(`maxEphemeralIdleSessions 必须是非负整数，当前值：${this.maxEphemeralIdleSessions}`);
     }
     if (!Number.isInteger(this.sessionIdleTtlMs) || this.sessionIdleTtlMs < 0) {
       throw new Error(`sessionIdleTtlMs 必须是非负整数，当前值：${this.sessionIdleTtlMs}`);
@@ -313,6 +318,7 @@ export class DeepSeekOrchestrator {
             model: sel.model,
             reasoningEffort: sel.reasoningEffort || existing?.reasoningEffort || null,
             ...(this.executor === 'codex' ? { sandbox: effectiveSandbox } : {}),
+            ephemeral: Boolean(res?.ephemeral),
             activeTaskId: null,
             completedTasks: existing?.completedTasks || 0,
             imageInteractions: existing?.imageInteractions || 0,
@@ -346,6 +352,7 @@ export class DeepSeekOrchestrator {
           model: sel.model,
           reasoningEffort: sel.reasoningEffort,
           ...(this.executor === 'codex' ? { sandbox: effectiveSandbox } : {}),
+          ephemeral: Boolean(res?.ephemeral),
           activeTaskId: null,
           completedTasks: 0,
           imageInteractions: 0,
@@ -1205,15 +1212,26 @@ export class DeepSeekOrchestrator {
           && (!s.evictCooldownUntil || now >= s.evictCooldownUntil))
         .sort((a, b) => String(a.lastUsedAt || '').localeCompare(String(b.lastUsedAt || '')));
 
+      // 持久会话遵循短 TTL 与 maxIdleSessions；无痕会话（ephemeral）退订即永久销毁，
+      // 因此豁免短 TTL 回收，仅保留宽松防泄漏上限（显式 maxIdleSessions=0 仍立刻回收）。
+      const durableIdle = idleActive.filter((s) => !s.ephemeral);
+      const ephemeralIdle = idleActive.filter((s) => s.ephemeral === true);
+      const ephemeralLimit = this.maxIdleSessions === 0
+        ? 0
+        : Math.max(this.maxIdleSessions, this.maxEphemeralIdleSessions);
+
       let candidate = null;
       if (this.sessionIdleTtlMs > 0) {
-        candidate = idleActive.find((s) => {
+        candidate = durableIdle.find((s) => {
           const lastMs = Date.parse(s.lastUsedAt || '');
           return Number.isFinite(lastMs) && (now - lastMs) >= this.sessionIdleTtlMs;
         }) || null;
       }
-      if (!candidate && idleActive.length > this.maxIdleSessions) {
-        candidate = idleActive[0];
+      if (!candidate && durableIdle.length > this.maxIdleSessions) {
+        candidate = durableIdle[0];
+      }
+      if (!candidate && ephemeralIdle.length > ephemeralLimit) {
+        candidate = ephemeralIdle[0];
       }
       if (!candidate) break;
 
@@ -1689,6 +1707,7 @@ export class DeepSeekOrchestrator {
       activeInProcess: s.activeInProcess,
       model: s.model,
       reasoningEffort: s.reasoningEffort,
+      ...(s.ephemeral ? { ephemeral: true } : {}),
       activeTaskId: s.activeTaskId,
       lastUsedAt: s.lastUsedAt,
     }));
