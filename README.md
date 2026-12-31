@@ -271,6 +271,10 @@ All new variables use the `AGENT_LEAD_*` prefix while keeping full backward comp
 | `AGENT_LEAD_OPENCODE_MODEL` | `GEMINI_OPENCODE_DEFAULT_MODEL` | *(native)* | Optional default OpenCode model |
 | `AGENT_LEAD_OPENCODE_EFFORT` | `GEMINI_OPENCODE_DEFAULT_EFFORT` | *(native)* | Optional default OpenCode reasoning effort |
 | `AGENT_LEAD_SANDBOX_PROXY` | `GEMINI_SANDBOX_PROXY` | *(empty)* | Windows loopback HTTP(S) proxy marker to clear inside offline Codex sandbox commands |
+| `AGENT_LEAD_CODEX_EPHEMERAL` | `GEMINI_CODEX_EPHEMERAL` | `1` | Use native ephemeral Codex threads (`ephemeral: true`) by default to keep the desktop inbox clean and avoid rollout growth; set `0` for cross-restart `thread/resume` |
+| `AGENT_LEAD_CODEX_LOG_DIR` | `GEMINI_CODEX_LOG_DIR` | `<stateDir>/codex/logs` | Redirect Codex App Server `logs_2.sqlite` into the state directory; set `0`/`off`/`none` to use the default location |
+| `AGENT_LEAD_OPENCODE_ISOLATE_DATA` | `GEMINI_OPENCODE_ISOLATE_DATA` | `1` | Isolate OpenCode `XDG_DATA_HOME` and `XDG_STATE_HOME` by default (keeps config and static cache shared; syncs `auth.json` when present) |
+| `AGENT_LEAD_OPENCODE_DATA_DIR` | `GEMINI_OPENCODE_DATA_DIR` | `<stateDir>/opencode` | Custom root directory for isolated OpenCode data and state |
 | `AGENT_LEAD_WORKTREE_GC` | `GEMINI_LEAD_WORKTREE_GC` | disabled | Set to `1` to enable hourly automatic cleanup of eligible expired worktrees |
 | `DSH_PERMISSION_MODE` | — | `workspace-write` | Optional legacy DSH permission mode (`workspace-write` or `danger-full-access`) |
 

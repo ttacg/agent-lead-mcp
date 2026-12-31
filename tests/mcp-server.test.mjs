@@ -186,7 +186,13 @@ test('两个 stdio 进程共享增量等待、steer、取消和恢复，模拟 A
       Object.entries(process.env).filter(([k]) => !/^(AGENT_LEAD_|GEMINI_|DSH_)/.test(k)),
     );
     const child = spawn(process.execPath, ['--import', new URL('./mock-app-server.mjs', import.meta.url).href, serverScript], {
-      env: { ...cleanEnv, GEMINI_DSH_STATE_DIR: root, GEMINI_LEAD_ENABLE_DSH: '', GEMINI_CODEX_BIN: 'codex' },
+      env: {
+        ...cleanEnv,
+        GEMINI_DSH_STATE_DIR: root,
+        GEMINI_LEAD_ENABLE_DSH: '',
+        GEMINI_CODEX_BIN: 'codex',
+        AGENT_LEAD_CODEX_EPHEMERAL: '0',
+      },
       stdio: ['pipe', 'pipe', 'inherit'],
     });
     children.push(child);

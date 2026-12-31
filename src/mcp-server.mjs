@@ -4,8 +4,10 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { DshAcpClient } from './acp-client.mjs';
 import { DeepSeekOrchestrator } from './orchestrator.mjs';
 import { CodexClient } from './codex-client.mjs';
+import { prepareOpenCodeIsolationEnv } from './opencode-isolation.mjs';
 import { WorktreeManager } from './worktree-manager.mjs';
 import {
   PACKAGE_VERSION,
@@ -30,10 +32,18 @@ const enabled = acpMode !== 'none';
 const worktrees = new WorktreeManager(path.join(DEFAULT_STATE_DIR, 'worktrees'));
 const dsh = enabled ? new DeepSeekOrchestrator({
   stateDir: DEFAULT_STATE_DIR, worktreeManager: worktrees, openCode, executor: prefix,
-  acpOptions: openCode ? {
-    executable: resolveOpenCodeBin(process.env), args: ['acp'], label: 'OpenCode ACP',
-    env: { ELECTRON_RUN_AS_NODE: null },
-  } : {},
+  ...(openCode ? {
+    clientFactory: (hooks) => {
+      const isolation = prepareOpenCodeIsolationEnv({ stateDir: DEFAULT_STATE_DIR });
+      return new DshAcpClient({
+        executable: resolveOpenCodeBin(process.env),
+        args: ['acp'],
+        label: 'OpenCode ACP',
+        env: { ELECTRON_RUN_AS_NODE: null, ...isolation.env },
+        ...hooks,
+      });
+    },
+  } : { acpOptions: {} }),
 }) : null;
 const codexStateDir = path.join(DEFAULT_STATE_DIR, 'codex');
 const codex = new DeepSeekOrchestrator({

@@ -83,6 +83,7 @@ function createCodexHarness(t, opts = {}) {
           stateDir,
           executable: 'codex',
           desktopDrainTimeoutMs: opts.desktopDrainTimeoutMs ?? 5000,
+          ...(opts.ephemeral !== undefined ? { ephemeral: opts.ephemeral } : {}),
           ...hooks,
         });
         clients.push(c);
@@ -133,7 +134,7 @@ function createCodexHarness(t, opts = {}) {
 }
 
 test('F01: 跨重启续接只读会话时，权限升级遇锁冲突失败不污染原会话沙箱', async (t) => {
-  const { cwd, extra, stateDir, createOrch, calls } = createCodexHarness(t);
+  const { cwd, extra, stateDir, createOrch, calls } = createCodexHarness(t, { ephemeral: false });
 
   const orch1 = createOrch();
   const initial = await orch1.runTask({ cwd, prompt: 'initial review', sandbox: 'read-only' });
@@ -167,6 +168,7 @@ test('F02: 同一未加载只读会话并发恢复时只派发一个任务', asy
   let releaseFirst;
   const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
   const { cwd, createOrch, calls } = createCodexHarness(t, {
+    ephemeral: false,
     async onRpc(method, p) {
       if (method === 'thread/resume') {
         resumeCount += 1;

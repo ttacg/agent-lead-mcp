@@ -27,6 +27,7 @@
 | 长任务与超时 | 阻塞等待直到客户端超时 | **后台异步执行 + 游标式增量等待 `orch_tasks_wait`**（无变化时返回 `unchanged: true`） |
 | 上下文瘦身 | 原样倾倒大段 diff 与日志 | 分离 `commentary` / `final_answer`，剥离大 diff 仅保留 `editedFiles`，限制预览体积 |
 | 桌面自动化 | 多个任务同时抢鼠标键盘 | 专属隔离进程 + 全局 `locks/desktop/` 互斥锁 |
+| 桌面会话清净 | 后台任务刷屏桌面端未读、撑爆 C 盘历史 | Codex 默认 `ephemeral: true` + `--log-dir` 导流；OpenCode 默认隔离 `XDG_DATA_HOME` / `XDG_STATE_HOME` |
 | 环境自检 | 靠报错猜环境 | 离线自检 **`npm run doctor`**（含临时可写/硬链接探测并自动清理），自动脱敏代理凭据 |
 
 ---
@@ -271,6 +272,10 @@ orch_worktree({ "action": "cleanup", "task_id": "task-ui", "delete_branch": true
 | `AGENT_LEAD_OPENCODE_MODEL` | `GEMINI_OPENCODE_DEFAULT_MODEL` | *（继承原生）* | 可选默认 OpenCode 模型 |
 | `AGENT_LEAD_OPENCODE_EFFORT` | `GEMINI_OPENCODE_DEFAULT_EFFORT` | *（继承原生）* | 可选默认 OpenCode 推理强度 |
 | `AGENT_LEAD_SANDBOX_PROXY` | `GEMINI_SANDBOX_PROXY` | *（空）* | Windows 离线 Codex 沙箱命令需清空的回环 HTTP(S) 代理标记 |
+| `AGENT_LEAD_CODEX_EPHEMERAL` | `GEMINI_CODEX_EPHEMERAL` | `1` | 默认启用 Codex 原生无痕线程（`ephemeral: true`），避免桌面端未读刷屏与 C 盘 rollout 堆积；设 `0` 恢复跨重启 `thread/resume` |
+| `AGENT_LEAD_CODEX_LOG_DIR` | `GEMINI_CODEX_LOG_DIR` | `<stateDir>/codex/logs` | 将 Codex App Server 的 `logs_2.sqlite` 导流到状态目录；设为 `0`/`off`/`none` 恢复默认位置 |
+| `AGENT_LEAD_OPENCODE_ISOLATE_DATA` | `GEMINI_OPENCODE_ISOLATE_DATA` | `1` | 默认隔离 OpenCode 的 `XDG_DATA_HOME` 与 `XDG_STATE_HOME`（保留配置与静态缓存，按需同步 `auth.json`） |
+| `AGENT_LEAD_OPENCODE_DATA_DIR` | `GEMINI_OPENCODE_DATA_DIR` | `<stateDir>/opencode` | 自定义 OpenCode 隔离数据根目录 |
 | `AGENT_LEAD_WORKTREE_GC` | `GEMINI_LEAD_WORKTREE_GC` | 关闭 | 设为 `1` 后每小时最多一次自动清理可安全回收的过期工作树 |
 | `DSH_PERMISSION_MODE` | — | `workspace-write` | 可选 DSH 兼容模式权限预设（`workspace-write` 或 `danger-full-access`） |
 

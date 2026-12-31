@@ -2,7 +2,14 @@ import { execFileSync as defaultExecFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DshAcpClient } from './acp-client.mjs';
-import { PACKAGE_VERSION, classifyProxyUrl, resolveCodexBinEnv, resolveSandboxProxy } from './config.mjs';
+import {
+  PACKAGE_VERSION,
+  classifyProxyUrl,
+  resolveCodexBinEnv,
+  resolveCodexEphemeral,
+  resolveCodexLogDir,
+  resolveSandboxProxy,
+} from './config.mjs';
 import { canonicalizeDirectory } from './workspace-lock.mjs';
 
 const clientInfo = { name: 'agent-lead-mcp', title: 'Agent Lead MCP', version: PACKAGE_VERSION };
@@ -121,19 +128,38 @@ export function resolveCodexExecutable({
 
 // Adapt Codex's official app-server lifecycle to the existing task recorder.
 export class CodexClient {
-  constructor({ stateDir, executable, onExit = () => {}, onSessionUpdate, desktop = false, subagents = false, desktopDrainTimeoutMs = 5000 }) {
+  constructor({
+    stateDir,
+    executable,
+    onExit = () => {},
+    onSessionUpdate,
+    desktop = false,
+    subagents = false,
+    desktopDrainTimeoutMs = 5000,
+    ephemeral = resolveCodexEphemeral(process.env),
+    logDir = resolveCodexLogDir(process.env, path.join(stateDir, 'logs')),
+  }) {
     this.profile = { desktop, subagents };
     this.desktopDrainTimeoutMs = desktopDrainTimeoutMs;
+    this.ephemeral = Boolean(ephemeral);
+    this.logDir = logDir || null;
     this.threadDir = path.join(stateDir, 'threads');
     fs.mkdirSync(this.threadDir, { recursive: true });
+    if (this.logDir) fs.mkdirSync(this.logDir, { recursive: true });
     this.threads = new Map();
     this.turns = new Map();
     this.catalogPromise = null;
     this.onSessionUpdate = onSessionUpdate;
     this.rpc = new DshAcpClient({
       executable: resolveCodexExecutable({ executable }),
-      args: [...sandboxProxyArgs(), ...featureArgs(this.profile),
-        'app-server', '--listen', 'stdio://'],
+      args: [
+        ...sandboxProxyArgs(),
+        ...featureArgs(this.profile),
+        'app-server',
+        ...(this.logDir ? ['--log-dir', this.logDir] : []),
+        '--listen',
+        'stdio://',
+      ],
       env: { ELECTRON_RUN_AS_NODE: null, CODEX_WINDOWS_REGISTERED_CORE: null, WORKFLOW_CODEX_DELEGATE: '1' },
       label: 'Codex app-server',
       protocolEnvelope: {},
@@ -250,6 +276,7 @@ export class CodexClient {
       model: record.model,
       reasoningEffort: record.reasoningEffort,
       sandbox: record.sandbox || 'native',
+      ephemeral: Boolean(record.ephemeral),
       updatedAt: record.updatedAt || new Date().toISOString(),
     });
     try {
@@ -291,6 +318,11 @@ export class CodexClient {
       case 'session/new':
       case 'session/resume': {
         const saved = sessionId ? this.#savedThread(sessionId) : null;
+        if (saved && saved.ephemeral === true && !this.threads.has(sessionId)) {
+          throw new Error(
+            'Codex 无痕会话（ephemeral）在关闭或进程重启后不可恢复；请新建会话（可通过 handoff_from 继承前序摘要），或设置 AGENT_LEAD_CODEX_EPHEMERAL=0 启用跨重启持久会话。',
+          );
+        }
         if (saved && canonicalizeDirectory(saved.cwd).compareKey !== canonicalizeDirectory(cwd).compareKey) {
           throw new Error(`Codex 会话绑定到 ${saved.cwd}。`);
         }
@@ -304,7 +336,7 @@ export class CodexClient {
           developerInstructions: 'Complete the assigned task within its workspace. ' +
             'Respect the user’s delegation limits and workspace boundaries. ' +
             'Use desktop tools only for a task explicitly marked as holding the desktop lease. If sandbox setup or permission errors persist, report the blocked operation and path to Gemini. Do not create a replacement project copy to work around permissions.',
-          ...(saved ? { threadId: sessionId } : { threadSource: 'gemini-lead' }),
+          ...(saved ? { threadId: sessionId } : { threadSource: 'gemini-lead', ...(this.ephemeral ? { ephemeral: true } : {}) }),
         }, { timeoutMs: THREAD_OPEN_TIMEOUT_MS });
         const openedRecord = {
           sessionId: opened.thread.id,
@@ -314,6 +346,7 @@ export class CodexClient {
           model: opened.model,
           reasoningEffort: opened.reasoningEffort,
           sandbox: requestedSandbox,
+          ephemeral: Boolean(saved ? saved.ephemeral : (this.ephemeral || opened.thread?.ephemeral)),
           updatedAt: new Date().toISOString(),
         };
         try {
@@ -340,6 +373,7 @@ export class CodexClient {
           .flatMap((name) => {
             try { return [this.#savedThread(name.slice(0, -5))]; } catch { return []; }
           })
+          .filter((entry) => !(entry.ephemeral === true && !this.threads.has(entry.sessionId)))
           .filter((entry) => !key || (process.platform === 'win32' ? entry.cwd.toLowerCase() : entry.cwd) === key)
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
         return { sessions };

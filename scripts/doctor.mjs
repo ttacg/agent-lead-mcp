@@ -19,7 +19,11 @@ import {
   PACKAGE_VERSION,
   classifyProxyUrl,
   resolveAcpMode,
+  resolveCodexEphemeral,
+  resolveCodexLogDir,
   resolveOpenCodeBin,
+  resolveOpenCodeDataDir,
+  resolveOpenCodeIsolateData,
   resolveSandboxProxy,
   resolveStateDir,
 } from '../src/config.mjs';
@@ -172,7 +176,29 @@ async function runDoctor() {
         : `not enabled (current ACP mode: ${acpMode})`),
   });
 
-  // 7. 代理脱敏检测（绝不输出真实凭据）
+  // 7. 会话隔离与日志导流配置（只读展示生效策略，不读取或打印任何凭据）
+  try {
+    const codexEphemeral = resolveCodexEphemeral(process.env);
+    const codexLogDir = resolveCodexLogDir(process.env, path.join(targetState, 'codex', 'logs'));
+    const opencodeIsolateData = resolveOpenCodeIsolateData(process.env);
+    const opencodeDataDir = opencodeIsolateData
+      ? resolveOpenCodeDataDir(process.env, path.join(targetState, 'opencode'))
+      : null;
+    checks.push({
+      name: 'session_isolation',
+      status: 'ok',
+      detail: {
+        codexEphemeral,
+        codexLogDir: codexLogDir || 'native',
+        opencodeIsolateData,
+        opencodeDataDir: opencodeDataDir || 'native',
+      },
+    });
+  } catch (err) {
+    checks.push({ name: 'session_isolation', status: 'error', detail: err.message });
+  }
+
+  // 8. 代理脱敏检测（绝不输出真实凭据）
   const rawHttpProxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || '';
   const sandboxProxy = resolveSandboxProxy(process.env);
   const proxyInfo = classifyProxyUrl(rawHttpProxy);

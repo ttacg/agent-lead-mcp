@@ -107,6 +107,78 @@ export function resolveWorktreeGcEnabled(env = process.env) {
 }
 
 /**
+ * 严格解析布尔环境变量。
+ * @param {string | undefined} raw
+ * @param {boolean} defaultValue
+ * @param {string} name
+ * @returns {boolean}
+ */
+function parseBooleanEnv(raw, defaultValue, name) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return defaultValue;
+  }
+  const normalized = String(raw).trim().toLowerCase();
+  if (['1', 'true', 'on', 'yes'].includes(normalized)) return true;
+  if (['0', 'false', 'off', 'no'].includes(normalized)) return false;
+  throw new Error(`环境变量 ${name} 必须是布尔值（1/0/true/false/on/off/yes/no），当前值：${String(raw).trim()}`);
+}
+
+/**
+ * 解析是否对新建 Codex 线程默认启用无痕模式（ephemeral: true）。
+ * 默认开启，避免后台任务污染桌面端会话列表与 C 盘 rollout。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {boolean}
+ */
+export function resolveCodexEphemeral(env = process.env) {
+  const raw = env.AGENT_LEAD_CODEX_EPHEMERAL ?? env.GEMINI_CODEX_EPHEMERAL;
+  return parseBooleanEnv(raw, true, 'AGENT_LEAD_CODEX_EPHEMERAL');
+}
+
+/**
+ * 解析 Codex App Server SQLite 日志目录（--log-dir）。
+ * 为空时回退 fallbackDir；设为 0/false/off/none 时禁用覆写。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {string | null} [fallbackDir]
+ * @returns {string | null}
+ */
+export function resolveCodexLogDir(env = process.env, fallbackDir = null) {
+  const raw = env.AGENT_LEAD_CODEX_LOG_DIR ?? env.GEMINI_CODEX_LOG_DIR;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return fallbackDir;
+  }
+  const trimmed = String(raw).trim();
+  if (['0', 'false', 'off', 'none'].includes(trimmed.toLowerCase())) {
+    return null;
+  }
+  return path.resolve(trimmed);
+}
+
+/**
+ * 解析是否启用 OpenCode 数据与状态目录隔离（覆写 XDG_DATA_HOME 与 XDG_STATE_HOME）。
+ * 默认开启，避免后台 ACP 任务污染桌面端 opencode.db 与增加 C 盘占用。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {boolean}
+ */
+export function resolveOpenCodeIsolateData(env = process.env) {
+  const raw = env.AGENT_LEAD_OPENCODE_ISOLATE_DATA ?? env.GEMINI_OPENCODE_ISOLATE_DATA;
+  return parseBooleanEnv(raw, true, 'AGENT_LEAD_OPENCODE_ISOLATE_DATA');
+}
+
+/**
+ * 解析 OpenCode 隔离数据根目录。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {string | null} [fallbackDir]
+ * @returns {string | null}
+ */
+export function resolveOpenCodeDataDir(env = process.env, fallbackDir = null) {
+  const raw = env.AGENT_LEAD_OPENCODE_DATA_DIR ?? env.GEMINI_OPENCODE_DATA_DIR;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return fallbackDir;
+  }
+  return path.resolve(String(raw).trim());
+}
+
+/**
  * 严格解析非负整数环境变量，禁止吞掉合法的 0 值。
  * @param {string | undefined} raw
  * @param {number} defaultValue
