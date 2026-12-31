@@ -363,7 +363,9 @@ test('新线程绑定失败退订，取消仅中断对应 Turn，迟到的完成
     client.threads.set(sessionId, {sessionId,cwd:stateDir});
     return client.request('session/prompt', {sessionId,prompt:[]});
   });
-  await client.notify('session/cancel', {sessionId:'a'});
+  assert.deepEqual(await client.notify('session/cancel', {sessionId:'a'}), {
+    delivered: true, acknowledged: true,
+  });
   assert.deepEqual(calls, [['turn/interrupt', { threadId:'a', turnId:'a-1' }]]);
   const end = (threadId,id,status) => client.rpc.onNotification('turn/completed',{threadId,turn:{id,status}});
   end('a','a-0','completed');

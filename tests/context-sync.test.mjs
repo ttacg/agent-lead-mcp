@@ -364,7 +364,11 @@ test('取消超时保持共享客户端和双任务锁，自然完成胜出，�
   t.after(() => clearTimeout(timer));
   const stopped = await orch.cancelTask(a.taskId);
   assert.equal(stopped.status,'running');
-  assert.equal(stopped.cancellation.state,'acknowledged');
+  assert.equal(stopped.cancellation.state,'sent');
+  assert.equal(stopped.cancellation.waitTimedOut, true);
+  const retried = await orch.cancelTask(a.taskId);
+  assert.equal(retried.cancellation.state, 'sent');
+  assert.equal(retried.cancellation.attempts, 2);
   assert.equal(orch.locks.held.size,2);
   assert.equal(orch.client,client);
   for (const task of [a,b]) pending.get(task.sessionId)({ stopReason:'completed' });

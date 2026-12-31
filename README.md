@@ -235,7 +235,7 @@ orch_worktree({ "action": "cleanup", "task_id": "task-ui", "delete_branch": true
 | `opencode_task_control` | *(When `AGENT_LEAD_ACP=opencode`)* Cancel a running OpenCode task. |
 | `opencode_session` | *(When `AGENT_LEAD_ACP=opencode`)* `open`, `list`, or `close` OpenCode sessions. |
 | `orch_tasks_wait` | Wait for one or more tasks (`mode: "any" \| "all"`, `wait_seconds: 0–120`) using per-task incremental `cursor`s. |
-| `orch_status` | Non-cold-start status snapshot of sessions, tasks, workspace/desktop locks, and worktrees (reaps stale dead-PID locks and old instance snapshots). |
+| `orch_status` | Non-cold-start status snapshot of sessions, tasks, workspace/desktop locks, and worktrees that filters out stale locks and prunes excess historical instance snapshots. Stale lock files are removed on the next lock acquisition. |
 | `orch_worktree` | `list` (with optional `inspect: true`), `cleanup` (`task_id`, optional `dry_run`, `force`, `delete_branch`), or `cleanup_expired`. |
 
 *(Optional legacy compatibility: set `AGENT_LEAD_ACP=dsh` or `GEMINI_LEAD_ENABLE_DSH=1` to expose `dsh_*` tools instead of `opencode_*`.)*

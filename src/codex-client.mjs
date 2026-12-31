@@ -1,4 +1,5 @@
 import { execFileSync as defaultExecFileSync } from 'node:child_process';
+import { publish } from './atomic-json.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DshAcpClient } from './acp-client.mjs';
@@ -327,8 +328,7 @@ export class CodexClient {
   /** 原子持久化 Codex 会话元数据（含 cwd、模型、推理强度与最近沙箱）。 */
   #saveThreadRecord(record) {
     const file = this.#threadFile(record.sessionId);
-    const tmp = `${file}.${process.pid}.tmp`;
-    const payload = JSON.stringify({
+    publish(file, {
       sessionId: record.sessionId,
       cwd: record.cwd,
       model: record.model,
@@ -337,16 +337,6 @@ export class CodexClient {
       ephemeral: Boolean(record.ephemeral),
       updatedAt: record.updatedAt || new Date().toISOString(),
     });
-    try {
-      fs.writeFileSync(tmp, payload, 'utf8');
-      fs.renameSync(tmp, file);
-    } catch {
-      try {
-        fs.writeFileSync(file, payload, 'utf8');
-      } finally {
-        fs.rmSync(tmp, { force: true });
-      }
-    }
   }
 
   /** 在不冷启动子进程的前提下读取已保存的会话元数据。 */
@@ -542,7 +532,7 @@ export class CodexClient {
       if (!turnId || this.turns.get(sessionId) !== turn) throw new Error('No matching active turn');
       return this.rpc.request('turn/interrupt', {
         threadId: sessionId, turnId,
-      }, { timeoutMs: CONTROL_RPC_TIMEOUT_MS });
+      }, { timeoutMs: CONTROL_RPC_TIMEOUT_MS }).then(() => ({ delivered: true, acknowledged: true }));
     });
   }
 

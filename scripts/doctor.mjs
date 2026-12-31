@@ -82,33 +82,33 @@ async function runDoctor() {
       : `${process.version} is older than required v${MIN_NODE.join('.')}`,
   });
 
-  // 2. node:sqlite 可用性与事务测试
+  const defaultState = resolveStateDir(process.env, path.resolve(__dirname, '..', '.state'));
+  const targetState = path.resolve(values['state-dir'] || defaultState);
+  // 在状态目录最近的现有祖先目录上验证磁盘事务，避免留下空目录。
+  let probeDir = targetState;
+  while (!fs.existsSync(probeDir) && path.dirname(probeDir) !== probeDir) probeDir = path.dirname(probeDir);
+
   try {
     const { DatabaseSync } = await import('node:sqlite');
-    const db = new DatabaseSync(':memory:', { timeout: 1000 });
+    const temp = fs.mkdtempSync(path.join(probeDir, '.doctor-sqlite-'));
     try {
-      db.exec('CREATE TABLE t (id INTEGER PRIMARY KEY, val TEXT); INSERT INTO t (val) VALUES (\'ok\');');
-      const row = db.prepare('SELECT val FROM t WHERE id = 1').get();
-      if (row?.val !== 'ok') throw new Error('unexpected query result');
+      const db = new DatabaseSync(path.join(temp, 'probe.sqlite'));
+      try {
+        db.exec("CREATE TABLE t (val TEXT); BEGIN IMMEDIATE; INSERT INTO t VALUES ('ok'); COMMIT;");
+        if (db.prepare('SELECT val FROM t').get()?.val !== 'ok') throw new Error('unexpected query result');
+      } finally {
+        db.close();
+      }
     } finally {
-      db.close();
+      fs.rmSync(temp, { recursive: true, force: true, maxRetries: 3 });
     }
-    checks.push({ name: 'node_sqlite', status: 'ok', detail: 'DatabaseSync read/write transaction succeeded' });
+    checks.push({ name: 'node_sqlite', status: 'ok', detail: 'On-disk CREATE TABLE, BEGIN IMMEDIATE, INSERT, COMMIT and readback succeeded' });
   } catch (err) {
     checks.push({ name: 'node_sqlite', status: 'error', detail: err?.message || String(err) });
   }
 
   // 3. 状态目录可写性与硬链接能力
-  const defaultState = resolveStateDir(process.env, path.resolve(__dirname, '..', '.state'));
-  const targetState = path.resolve(values['state-dir'] || defaultState);
-  let probeDir = targetState;
   try {
-    // 只读探测：如果目标目录尚不存在，向上找到最近已存在的祖先目录，避免 doctor 留下空目录
-    while (!fs.existsSync(probeDir)) {
-      const parent = path.dirname(probeDir);
-      if (parent === probeDir) break;
-      probeDir = parent;
-    }
     fs.accessSync(probeDir, fs.constants.R_OK | fs.constants.W_OK);
     const nonce = `.doctor-${process.pid}-${randomUUID()}`;
     const src = path.join(probeDir, `${nonce}.src`);

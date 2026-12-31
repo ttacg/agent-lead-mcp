@@ -155,6 +155,9 @@ export class DeepSeekOrchestrator {
     /** @type {Promise<void> | null} */
     this.evictPromise = null;
     this.snapshotTimer = null;
+    this.snapshotError = null;
+    this.snapshotRetryCount = 0;
+    this.snapshotRetryTimer = null;
     this.cancelPollTimer = setInterval(() => this.#pollExternalCancels(), EXTERNAL_CANCEL_POLL_MS);
     this.cancelPollTimer.unref();
     this.idleSweepTimer = this.idleSweepIntervalMs > 0
@@ -175,15 +178,17 @@ export class DeepSeekOrchestrator {
     }
 
     this.startingPromise = (async () => {
+      let boundClient;
       const hooks = {
-        onSessionUpdate: (params) => this.#handleSessionUpdate(params),
-        onPermissionRequest: (params) => this.#handlePermissionRequest(params),
-        onExit: (info) => this.#handleClientExit(info),
+        onSessionUpdate: (params) => this.#handleSessionUpdate(params, boundClient),
+        onPermissionRequest: (params) => this.#handlePermissionRequest(params, boundClient),
+        onExit: (info) => this.#handleClientExit(info, boundClient),
       };
       const client = this.clientFactory
         ? this.clientFactory(hooks)
         : new DshAcpClient({ ...this.acpOptions, ...hooks });
 
+      boundClient = client;
       this.client = client;
       await client.start();
       this.#writeSnapshotNow();
@@ -283,7 +288,10 @@ export class DeepSeekOrchestrator {
       if (targetSessionId) {
         const existing = this.sessions.get(targetSessionId);
         if (existing?.dedicated) throw new Error("SESSION_BUSY: dedicated");
-        if (existing && existing.activeInProcess) {
+        if (existing?.activeTaskId && existing.client && existing.client !== client) {
+          throw Object.assign(new Error('会话仍有运行中的任务'), { code: 'SESSION_BUSY' });
+        }
+        if (existing?.activeInProcess && (!existing.client || existing.client === client)) {
           if (!this.#sameDir(existing.cwd, canonical)) {
             throw new Error(`会话 ${targetSessionId} 绑定目录为 ${existing.cwd}，与请求的 ${canonical} 不一致。`);
           }
@@ -366,6 +374,7 @@ export class DeepSeekOrchestrator {
       }
 
       try {
+        if (!dedicated) record.client = client;
         const callerSpecifiedEffort = typeof reasoningEffort === 'string';
         const requestedOpenCodeModel = this.openCode
           ? (model || ((action === 'created' || action === 'resumed') && DEFAULT_OPENCODE_MODEL ? DEFAULT_OPENCODE_MODEL : null))
@@ -689,7 +698,7 @@ export class DeepSeekOrchestrator {
       // 权限放宽（如 read-only -> workspace-write）在拿锁并跑完 turn 后再持久化，
       // 防止锁冲突或启动失败永久污染原会话的默认沙箱。
       const openSandbox = codex && explicitSandbox && explicitSandbox !== 'native' ? explicitSandbox : null;
-      if (!session || !session.activeInProcess) {
+      if (!session?.activeInProcess || (session.client && (session.client !== this.client || !session.client.isAlive()))) {
         const opened = await this.openSession({
           cwd: targetCwd, dedicated,
           sessionId: sessionId || null,
@@ -739,6 +748,8 @@ export class DeepSeekOrchestrator {
       }
 
       client = dedicated || await this.ensureClient();
+      if (!dedicated && session.client && session.client !== client) throw new Error('会话所属进程已更换，请重试');
+      if (!dedicated) session.client = client;
       const requested = codex && policy(session.cwd, effectiveSandbox, writableRoots, networkAccess, approvalPolicy, activeWorktree);
       if (session.activeTaskId || (session.dedicated && session.dedicated !== dedicated)) throw new Error('SESSION_BUSY');
       if (codex && !this.#sameDir(session.cwd, canonicalizeDirectory(session.cwd).canonical)) throw new Error('执行目录身份已变化');
@@ -1012,37 +1023,47 @@ export class DeepSeekOrchestrator {
     }
 
     if (task.cancelPromise) return task.cancelPromise;
-    if (task.cancellation?.state === 'acknowledged') return this.#formatTaskDetail(task);
+    if (task.cancellation?.state === 'acknowledged' && !task.cancellation.waitTimedOut) return this.#formatTaskDetail(task);
     task.cancelReason = reason;
-    task.cancellation = { state: 'requested', reason, requestedAt };
+    task.cancellation = { state: 'requested', reason, requestedAt, attempts: task.cancellation?.attempts || 0 };
     task.cancelPromise = this.#stopTask(task);
     return task.cancelPromise;
   }
 
   async #stopTask(task) {
-    const { taskId } = task;
+    const { taskId, cancellation } = task;
+    cancellation.attempts++;
     try {
-      this.store.appendTaskEvent(taskId, { type: 'cancel_requested', reason: task.cancelReason, cancellation: task.cancellation });
-      this.#writeSnapshotNow();
+      this.store.appendTaskEvent(taskId, { type: 'cancel_requested', reason: task.cancelReason, cancellation });
     } catch (err) {
-      task.cancellation.auditError = err.message;
+      cancellation.auditError = err.message;
     }
+    this.#writeSnapshotSafe('cancel_requested');
 
-    const dedicated = this.sessions.get(task.sessionId)?.dedicated;
-    const owner = dedicated || this.client;
+    const session = this.sessions.get(task.sessionId);
+    const dedicated = session?.dedicated;
+    const owner = dedicated || session?.client || this.client;
     if (dedicated && !task.metadata.subagents?.enabled && !task.metadata.computerUse?.discovered) {
-      // During discovery there is no turn to interrupt. Close only this task's process.
+      // 发现阶段尚无可中断的轮次，仅停止该任务的专属进程。
       await dedicated.stop(1500);
     }
     if (owner?.isAlive()) {
-      // ACP 规范：session/cancel 为单向 JSON-RPC Notification
+      // 旧请求的迟到回执不能覆盖重试状态，单向通知只代表已发送。
       Promise.resolve().then(() => owner.notify('session/cancel', { sessionId: task.sessionId }))
-        .then(() => {
-          if (task.status !== 'running') return;
-          Object.assign(task.cancellation, { state: 'acknowledged', acknowledgedAt: new Date().toISOString() });
-          this.store.appendTaskEvent(taskId, { type: 'cancel_acknowledged', cancellation: task.cancellation });
-          this.#writeSnapshotNow();
-        }).catch(err => { task.cancellation.error = err.message; });
+        .then(res => {
+          if (task.status !== 'running' || task.cancellation !== cancellation) return;
+          if (res?.delivered === false) {
+            cancellation.error = res.error || 'delivery_failed';
+            return;
+          }
+          const state = res?.acknowledged === true ? 'acknowledged' : 'sent';
+          cancellation.state = state;
+          cancellation[state + 'At'] = new Date().toISOString();
+          this.store.appendTaskEvent(taskId, { type: 'cancel_' + state, cancellation });
+        }).catch(err => { cancellation.error = err.message; })
+        .finally(() => {
+          if (task.status === 'running' && task.cancellation === cancellation) this.#writeSnapshotSafe('cancel_delivery');
+        });
     }
 
     // 等待优雅停稳（最多 20 秒），避免取消后立即修改工作区产生竞态
@@ -1079,7 +1100,7 @@ export class DeepSeekOrchestrator {
     if (task.status === 'running') {
       task.cancelPromise = null;
       task.cancellation.waitTimedOut = true;
-      this.#writeSnapshotNow();
+      this.#writeSnapshotSafe('cancel_timeout');
     }
     return this.#formatTaskDetail(task);
   }
@@ -1109,7 +1130,7 @@ export class DeepSeekOrchestrator {
         if (session.activeTaskId) return { sessionId, closed: false, status: 'running' };
       }
 
-      const owner = session.dedicated || this.client;
+      const owner = session.dedicated || session.client || this.client;
       if (session.activeInProcess && owner?.isAlive()) {
         try {
           await owner.request('session/close', { sessionId }, { timeoutMs: this.controlTimeoutMs });
@@ -1129,7 +1150,7 @@ export class DeepSeekOrchestrator {
       if (dedicatedClient) {
         await dedicatedClient.stop(4000).catch(() => {});
       }
-      this.#writeSnapshotNow();
+      this.#writeSnapshotSafe('session_close');
       return { sessionId, closed: true };
     } finally {
       if (addedPending) this.pendingSessions.delete(sessionId);
@@ -1249,7 +1270,7 @@ export class DeepSeekOrchestrator {
 
       this.pendingSessions.add(sid);
       try {
-        if (!this.client?.isAlive()) {
+        if ((candidate.client && candidate.client !== this.client) || !this.client?.isAlive()) {
           if (this.sessions.get(sid) === candidate) {
             candidate.activeInProcess = false;
             this.sessions.delete(sid);
@@ -1281,18 +1302,10 @@ export class DeepSeekOrchestrator {
       }
     }
 
-    if (changed) {
-      try {
-        this.#writeSnapshotNow();
-      } catch (err) {
-        console.error(`[idleEvict:${this.executor}] snapshot: ${err?.message || String(err)}`);
-      }
-    }
+    if (changed) this.#writeSnapshotSafe('idle_eviction');
   }
 
-  /**
-   * 非冷启动读取当前进程内存与磁盘状态快照（供聚合状态工具使用，不启动子进程）。
-   */
+  /** 读取内存与磁盘状态快照，不启动子进程。 */
   getStatusSnapshot({ cwd = null } = {}) {
     const filterCwd = cwd ? canonicalizeDirectory(cwd).canonical : null;
     const disk = this.store.readSnapshot();
@@ -1331,6 +1344,7 @@ export class DeepSeekOrchestrator {
         state: t.cancellation?.state || null,
         message: `任务 ${t.taskId} 取消等待已超时，目前仍处于 running 状态且可能仍持有工作区锁。`,
       }));
+    if (this.snapshotError) warnings.push({ ...this.snapshotError });
     return {
       executor: this.executor,
       alive: Boolean(this.client?.isAlive() || [...this.sessions.values()].some(s => s.dedicated?.isAlive())),
@@ -1355,6 +1369,8 @@ export class DeepSeekOrchestrator {
    */
   async shutdown() {
     this.shuttingDown = true;
+    clearTimeout(this.snapshotRetryTimer);
+    this.snapshotRetryTimer = null;
     clearInterval(this.cancelPollTimer);
     if (this.idleSweepTimer) {
       clearInterval(this.idleSweepTimer);
@@ -1397,17 +1413,17 @@ export class DeepSeekOrchestrator {
     } catch (err) {
       console.error(`[shutdown:${this.executor}] desktop locks: ${err?.message || String(err)}`);
     }
-    this.#writeSnapshotNow();
+    this.#writeSnapshotSafe('shutdown');
   }
 
   /** 处理来自 DSH ACP 的语义更新事件 */
-  #handleSessionUpdate(params) {
+  #handleSessionUpdate(params, sourceClient) {
     const sessionId = params?.sessionId;
     const update = params?.update;
     if (!sessionId || !update) return;
 
     const session = this.sessions.get(sessionId);
-    if (!session) return;
+    if (!session || (sourceClient && !session.dedicated && session.client && session.client !== sourceClient)) return;
 
     if (update.sessionUpdate === 'config_option_update' && Array.isArray(update.configOptions)) {
       session.configOptions = update.configOptions;
@@ -1537,8 +1553,9 @@ export class DeepSeekOrchestrator {
   }
 
   /** 处理 DSH 权限回调：运行中自动放行单次操作，若任务已取消则拒绝 */
-  async #handlePermissionRequest(params) {
+  async #handlePermissionRequest(params, sourceClient) {
     const session = this.sessions.get(params?.sessionId);
+    if (sourceClient && session?.client && session.client !== sourceClient) return { outcome: { outcome: 'cancelled' } };
     const task = session?.activeTaskId ? this.tasks.get(session.activeTaskId) : null;
     const denied = !task ? 'no_active_task' : task.cancelReason ? 'cancel_requested'
       : this.openCode ? 'interactive_permission_required'
@@ -1561,9 +1578,10 @@ export class DeepSeekOrchestrator {
   }
 
   /** 处理底层 ACP 子进程退出或崩溃 */
-  #handleClientExit({ code, signal, stderr, expected }) {
+  #handleClientExit({ code, signal, stderr, expected }, exitedClient) {
+    if (this.client === exitedClient) this.client = null;
     for (const session of this.sessions.values()) {
-      if (session.dedicated) continue;
+      if (session.dedicated || (exitedClient && session.client && session.client !== exitedClient)) continue;
       session.activeInProcess = false;
       if (session.activeTaskId) {
         const task = this.tasks.get(session.activeTaskId);
@@ -1577,7 +1595,7 @@ export class DeepSeekOrchestrator {
         }
       }
     }
-    this.#writeSnapshotNow();
+    this.#writeSnapshotSafe('client_exit');
   }
 
   /** 统一收尾任务：清定时器、释放工作区锁、写终态日志与快照 */
@@ -1660,7 +1678,8 @@ export class DeepSeekOrchestrator {
         task.resultPersisted = true;
       });
       if (finalizeErrors.length) task.finalizeErrors = [...finalizeErrors];
-      safeStep('write_snapshot', () => this.#writeSnapshotNow());
+      safeStep('write_snapshot', () => this.#writeSnapshotSafe('task_finished', { rethrow: true }));
+      if (finalizeErrors.length) task.finalizeErrors = [...finalizeErrors];
     } finally {
       task.resolveDone(task);
       try {
@@ -1692,12 +1711,33 @@ export class DeepSeekOrchestrator {
   }
 
   #scheduleSnapshot() {
-    if (this.snapshotTimer) return;
+    if (this.shuttingDown || this.snapshotTimer) return;
     this.snapshotTimer = setTimeout(() => {
       this.snapshotTimer = null;
-      this.#writeSnapshotNow();
+      this.#writeSnapshotSafe('scheduled');
     }, 800);
     this.snapshotTimer.unref();
+  }
+
+  /** 后台刷新失败时保留告警，并合并同一轮故障的退避重试。 */
+  #writeSnapshotSafe(source, { rethrow = false } = {}) {
+    try {
+      this.#writeSnapshotNow();
+    } catch (err) {
+      this.snapshotError = {
+        code: 'SNAPSHOT_WRITE_FAILED', source, message: err?.message || String(err),
+        at: new Date().toISOString(), failures: (this.snapshotError?.failures || 0) + 1,
+      };
+      console.error(this.snapshotError);
+      if (!this.shuttingDown && !this.snapshotRetryTimer && this.snapshotRetryCount < 3) {
+        this.snapshotRetryTimer = setTimeout(() => {
+          this.snapshotRetryTimer = null;
+          this.#writeSnapshotSafe('retry');
+        }, 250 * 2 ** this.snapshotRetryCount++);
+        this.snapshotRetryTimer.unref();
+      }
+      if (rethrow) throw err;
+    }
   }
 
   #writeSnapshotNow() {
@@ -1735,6 +1775,10 @@ export class DeepSeekOrchestrator {
       ...(lockErrors.length ? { lockErrors } : {}),
       tasks,
     });
+    this.snapshotError = null;
+    this.snapshotRetryCount = 0;
+    clearTimeout(this.snapshotRetryTimer);
+    this.snapshotRetryTimer = null;
   }
 
   /** 任务摘要仅在指定上下文时公开文件指纹。 */

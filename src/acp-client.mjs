@@ -186,61 +186,73 @@ export class DshAcpClient {
    * @param {object} [params]
    */
   notify(method, params = {}) {
-    if (!this.isAlive()) return;
+    if (!this.isAlive()) return { delivered: false, acknowledged: false, error: 'process_not_alive' };
     const frame = { ...this.protocolEnvelope, method, params };
     try {
-      this.child.stdin.write(JSON.stringify(frame) + '\n', 'utf8');
-    } catch {
-      // 进程正在关闭时忽略写入错误
+      const { stdin } = this.child;
+      if (stdin.destroyed || stdin.writableEnded || stdin.writable === false) throw new Error('stdin_closed');
+      stdin.write(JSON.stringify(frame) + '\n', 'utf8');
+      return { delivered: true, acknowledged: false };
+    } catch (err) {
+      return { delivered: false, acknowledged: false, error: err?.message || 'process_not_alive' };
     }
   }
 
-  /** 优雅关闭 ACP 子进程 */
-  async stop(graceMs = 5000) {
-    if (!this.child) return;
+  /** 分阶段停止子进程，退出后不再等待后代进程继承的管道关闭。 */
+  async stop(graceMs = 5000, options = {}) {
     this.closing = true;
+    this.initialized = false;
     const child = this.child;
-    if (child.exitCode !== null || child.signalCode !== null || !child.pid) {
-      this.child = null;
-      return;
-    }
-
-    const exited = new Promise((resolve) => {
-      child.once('close', () => resolve());
+    const pid = child?.pid ?? null;
+    let exitCode = child?.exitCode ?? null;
+    let signalCode = child?.signalCode ?? null;
+    let stopped = !pid || exitCode !== null || signalCode !== null;
+    const { termWaitMs = 1500, killWaitMs = 1500 } = options;
+    let onExit;
+    const exited = new Promise(resolve => {
+      onExit = (code, signal) => {
+        stopped = true;
+        exitCode = code ?? child.exitCode ?? null;
+        signalCode = signal ?? child.signalCode ?? null;
+        resolve();
+      };
     });
+    const wait = async ms => {
+      let timer;
+      try {
+        await Promise.race([exited, new Promise(resolve => {
+          timer = setTimeout(resolve, ms);
+          timer.unref();
+        })]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
 
     try {
-      child.stdin.end();
-    } catch {
-      // 忽略
-    }
-
-    await Promise.race([
-      exited,
-      new Promise((resolve) => setTimeout(resolve, graceMs)),
-    ]);
-
-    if (child.exitCode === null) {
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // 忽略
-      }
-      await Promise.race([
-        exited,
-        new Promise((resolve) => setTimeout(resolve, 1500)),
-      ]);
-      if (child.exitCode === null) {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // 忽略
+      if (!stopped) {
+        child.once('exit', onExit);
+        child.once('close', onExit);
+        try { child.stdin.end(); } catch { /* 管道可能已关闭，继续等待退出。 */ }
+        await wait(graceMs);
+        for (const [signal, ms] of [['SIGTERM', termWaitMs], ['SIGKILL', killWaitMs]]) {
+          if (stopped) break;
+          try { child.kill(signal); } catch { /* 以退出事件为准。 */ }
+          await wait(ms);
         }
-        await exited;
+        if (!stopped) console.error('ACP 停止超时，强制终止后仍未确认退出，PID=' + pid);
+      }
+      return { stopped, timedOut: !stopped, exitCode, signalCode, pid };
+    } finally {
+      child?.off?.('exit', onExit);
+      child?.off?.('close', onExit);
+      if (stopped && child) {
+        for (const stream of [child.stdin, child.stdout, child.stderr]) {
+          if (!stream?.destroyed) stream?.destroy?.();
+        }
+        if (this.child === child) this.child = null;
       }
     }
-    this.child = null;
-    this.initialized = false;
   }
 
   /** @param {string} line */

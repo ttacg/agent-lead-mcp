@@ -236,7 +236,7 @@ orch_worktree({ "action": "cleanup", "task_id": "task-ui", "delete_branch": true
 | `opencode_task_control` | *（启用 `AGENT_LEAD_ACP=opencode` 时）* 取消运行中的 OpenCode 任务。 |
 | `opencode_session` | *（启用 `AGENT_LEAD_ACP=opencode` 时）* `open`、`list`、`close`。 |
 | `orch_tasks_wait` | 并发等待一个或多个任务（`mode: "any" \| "all"`，`wait_seconds: 0–120`），按任务返回独立游标 `cursor`。 |
-| `orch_status` | 非冷启动状态快照：查看会话、任务、工作区锁、桌面锁与工作树概览（自动回收僵尸锁与超限历史实例快照）。 |
+| `orch_status` | 非冷启动状态快照：查看会话、任务、工作区锁、桌面锁与工作树概览（过滤失效锁并回收超限历史实例快照）。失效锁文件会在下次获取锁时自动清理。 |
 | `orch_worktree` | `list`（可选 `inspect: true`）、`cleanup`（`task_id`，可选 `dry_run`、`force`、`delete_branch`）、`cleanup_expired`。 |
 
 *（可选历史兼容：设置 `AGENT_LEAD_ACP=dsh` 或 `GEMINI_LEAD_ENABLE_DSH=1` 时启用 `dsh_*` 工具。）*

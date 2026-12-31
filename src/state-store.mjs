@@ -107,33 +107,14 @@ export class StateStore {
    * @param {object} snapshot
    */
   writeSnapshot(snapshot) {
-    const payload = JSON.stringify(
-      {
-        schemaVersion: 1,
-        updatedAt: new Date().toISOString(),
-        pid: process.pid,
-        ...snapshot,
-      },
-      null,
-      2,
-    ) + '\n';
-    this.#replaceSnapshot(path.join(this.instancesDir, `${process.pid}.json`), payload);
-    this.#replaceSnapshot(this.snapshotPath, payload);
-  }
-
-  #replaceSnapshot(target, payload) {
-    const tmpPath = `${target}.${process.pid}.tmp`;
-    try {
-      fs.writeFileSync(tmpPath, payload, 'utf8');
-      fs.renameSync(tmpPath, target);
-    } catch {
-      // Windows 偶发短暂读锁时回退直接覆写
-      try {
-        fs.writeFileSync(target, payload, 'utf8');
-      } finally {
-        fs.rmSync(tmpPath, { force: true });
-      }
-    }
+    const record = {
+      schemaVersion: 1,
+      updatedAt: new Date().toISOString(),
+      pid: process.pid,
+      ...snapshot,
+    };
+    publish(path.join(this.instancesDir, process.pid + '.json'), record);
+    publish(this.snapshotPath, record);
   }
 
   /**
@@ -183,9 +164,9 @@ export class StateStore {
     const running = () => !this.readResult(taskId) &&
       this.readSnapshot()?.tasks.find(t => t.taskId === taskId && t.status === 'running');
     const task = running();
-    if (!task || task.cancellation) return null;
+    if (!task || (task.cancellation?.state === 'acknowledged' && !task.cancellation.waitTimedOut)) return null;
     try {
-      publish(reqFile, { taskId, reason, requestedAt: new Date().toISOString(), pid: process.pid }, true);
+      publish(reqFile, { taskId, reason, requestedAt: new Date().toISOString(), pid: process.pid }, !task.cancellation);
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
       if (!this.#readRequest(taskId, reqFile)) throw new Error('Invalid cancellation request: ' + reqFile);
