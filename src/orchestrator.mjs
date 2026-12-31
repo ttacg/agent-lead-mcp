@@ -9,6 +9,7 @@
  * - 可观测与可控：实时汇总工具调用、思考进度、回复内容、token 用量并落盘，同时支持 MCP 与独立 CLI 随时取消。
  */
 
+import { appendResponse, appendToolCall, formatTaskBrief, formatTaskDetail, summarizeToolInput } from './task-formatter.mjs';
 import { policy, inspectImages, sources } from './task-inputs.mjs';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -35,8 +36,6 @@ const DEFAULT_TIMEOUT_SECONDS = 600;
 const DEFAULT_REASONING_EFFORT = process.env.DSH_DEFAULT_REASONING_EFFORT ?? '';
 const DEFAULT_OPENCODE_MODEL = resolveOpenCodeDefaultModel(process.env);
 const DEFAULT_OPENCODE_EFFORT = resolveOpenCodeDefaultEffort(process.env);
-const MAX_INLINE_RESPONSE_CHARS = 16000;
-const MAX_RUNNING_RESPONSE_CHARS = 1500;
 const EXTERNAL_CANCEL_POLL_MS = 1000;
 const DEFAULT_CONTROL_TIMEOUT_MS = 30_000;
 const DEFAULT_SESSION_OPEN_TIMEOUT_MS = 90_000;
@@ -50,40 +49,6 @@ function clampNumber(value, fallback, min, max, name) {
     throw new Error(`${name} 必须是有效数字。`);
   }
   return Math.max(min, Math.min(value, max));
-}
-
-/** 截断过长字符串并保留首尾关键信息 */
-function truncateText(text, maxChars) {
-  if (typeof text !== 'string' || text.length <= maxChars) return text || '';
-  const head = Math.floor(maxChars * 0.7);
-  const tail = Math.max(200, maxChars - head - 80);
-  return (
-    text.slice(0, head) +
-    `\n\n... [已截断 ${text.length - head - tail} 字符，完整内容请查看任务日志] ...\n\n` +
-    text.slice(-tail)
-  );
-}
-
-/** 构造工具调用输入摘要，控制体积且保留关键命令/文件路径 */
-function summarizeToolInput(rawInput) {
-  if (rawInput === undefined || rawInput === null) return '';
-  if (typeof rawInput === 'string') return rawInput.slice(0, 240);
-  if (typeof rawInput === 'object') {
-    const keys = [
-      'command', 'path', 'file_path', 'mode', 'goal', 'cwd', 'pattern', 'query', 'skill',
-      'action', 'title', 'name', 'text', 'target', 'nativeWindowHandle', 'elementId',
-    ];
-    const parts = [];
-    for (const key of keys) {
-      if (rawInput[key] !== undefined && rawInput[key] !== '') {
-        const val = typeof rawInput[key] === 'string' ? rawInput[key] : JSON.stringify(rawInput[key]);
-        parts.push(`${key}=${val.slice(0, 140)}`);
-      }
-    }
-    if (parts.length) return parts.join(', ').slice(0, 260);
-    return JSON.stringify(rawInput).slice(0, 240);
-  }
-  return String(rawInput).slice(0, 240);
 }
 
 /** 从 ACP configOptions 提取当前模型与推理强度 */
@@ -513,7 +478,7 @@ export class DeepSeekOrchestrator {
     const recentTasks = [
       ...sortedTasks.filter((t) => t.status === 'running'),
       ...sortedTasks.filter((t) => t.status !== 'running').slice(0, 20),
-    ].map((t) => this.#formatTaskBrief(t));
+    ].map((t) => formatTaskBrief(t, this.executor));
 
     return {
       acpAlive: Boolean(this.client?.isAlive()),
@@ -838,6 +803,13 @@ export class DeepSeekOrchestrator {
         durationSeconds: 0,
         eventCount: 0,
         lastEventAt: new Date().toISOString(),
+        resultPersisted: false,
+        responseChars: 0,
+        responseBufferTruncated: false,
+        toolCallCount: 0,
+        evictedFailures: 0,
+        evictedDelegations: 0,
+        imageCalls: 0,
         assistantChunks: [],
         finalAssistantChunks: [],
         thoughtTail: '',
@@ -972,16 +944,7 @@ export class DeepSeekOrchestrator {
     if (!task) {
       const until = Date.now() + clampedWait * 1000;
       while (true) {
-        const result = this.store.readResult(taskId);
-        if (result && this.#belongsToExecutor(result)) return result;
-        const observed = this.store.readSnapshot()?.tasks.find((entry) => entry.taskId === taskId && this.#belongsToExecutor(entry));
-        if (observed?.status !== 'running') {
-          const terminal = this.store.readTerminalEvent(taskId);
-          if (terminal && this.#belongsToExecutor(terminal)) {
-            const latestResult = this.store.readResult(taskId);
-            return (latestResult && this.#belongsToExecutor(latestResult)) ? latestResult : terminal;
-          }
-        }
+        const observed = this.store.readTaskRecord(taskId, record => this.#belongsToExecutor(record));
         if (!observed) throw new Error(`未找到任务：${taskId}`);
         if (observed.status !== 'running' || Date.now() >= until) return observed;
         await delay(Math.min(500, Math.max(1, until - Date.now())), undefined, { ref: false });
@@ -1003,8 +966,8 @@ export class DeepSeekOrchestrator {
       }
     }
 
-    if (briefRunning && task.status === 'running') return { ...this.#formatTaskBrief(task), usage: task.usage };
-    return this.#formatTaskDetail(task);
+    if (briefRunning && task.status === 'running') return { ...formatTaskBrief(task, this.executor), usage: task.usage };
+    return formatTaskDetail(task, this.executor, this.sessions.get(task.sessionId));
   }
 
   /**
@@ -1019,11 +982,11 @@ export class DeepSeekOrchestrator {
       return this.waitTask({ taskId, waitSeconds: 25 });
     }
     if (task.status !== 'running') {
-      return this.#formatTaskDetail(task);
+      return formatTaskDetail(task, this.executor, this.sessions.get(task.sessionId));
     }
 
     if (task.cancelPromise) return task.cancelPromise;
-    if (task.cancellation?.state === 'acknowledged' && !task.cancellation.waitTimedOut) return this.#formatTaskDetail(task);
+    if (task.cancellation?.state === 'acknowledged' && !task.cancellation.waitTimedOut) return formatTaskDetail(task, this.executor, this.sessions.get(task.sessionId));
     task.cancelReason = reason;
     task.cancellation = { state: 'requested', reason, requestedAt, attempts: task.cancellation?.attempts || 0 };
     task.cancelPromise = this.#stopTask(task);
@@ -1102,7 +1065,7 @@ export class DeepSeekOrchestrator {
       task.cancellation.waitTimedOut = true;
       this.#writeSnapshotSafe('cancel_timeout');
     }
-    return this.#formatTaskDetail(task);
+    return formatTaskDetail(task, this.executor, this.sessions.get(task.sessionId));
   }
 
   /**
@@ -1131,11 +1094,15 @@ export class DeepSeekOrchestrator {
       }
 
       const owner = session.dedicated || session.client || this.client;
+      let remote = { remoteClosed: true };
       if (session.activeInProcess && owner?.isAlive()) {
         try {
           await owner.request('session/close', { sessionId }, { timeoutMs: this.controlTimeoutMs });
-        } catch {
-          // 进程可能已退出，忽略关闭错误
+        } catch (err) {
+          const remoteError = err?.message || String(err);
+          const remoteState = err?.code === 'ACP_REQUEST_TIMEOUT' ? 'unknown' : 'error';
+          remote = { remoteClosed: false, remoteState, remoteError };
+          console.error('[closeSession:' + sessionId + '] 远端关闭失败：' + remoteError);
         }
       }
 
@@ -1151,7 +1118,7 @@ export class DeepSeekOrchestrator {
         await dedicatedClient.stop(4000).catch(() => {});
       }
       this.#writeSnapshotSafe('session_close');
-      return { sessionId, closed: true };
+      return { sessionId, closed: true, ...remote };
     } finally {
       if (addedPending) this.pendingSessions.delete(sessionId);
     }
@@ -1324,7 +1291,7 @@ export class DeepSeekOrchestrator {
       }));
     const memTasks = [...this.tasks.values()]
       .filter((t) => !filterCwd || this.#sameDir(t.baseCwd || t.cwd, filterCwd) || this.#sameDir(t.cwd, filterCwd))
-      .map((t) => this.#formatTaskBrief(t));
+      .map((t) => formatTaskBrief(t, this.executor));
     const seenIds = new Set(memTasks.map((t) => t.taskId));
     const diskTasks = (disk?.tasks || [])
       .filter((t) => !seenIds.has(t.taskId) && this.#belongsToExecutor(t) && (!filterCwd || this.#sameDir(t.baseCwd || t.cwd, filterCwd) || this.#sameDir(t.cwd, filterCwd)));
@@ -1453,13 +1420,13 @@ export class DeepSeekOrchestrator {
     } else if (kind === 'agent_message_chunk') {
       const text = update.content?.type === 'text' ? update.content.text : '';
       if (text) {
-        task.assistantChunks.push(text);
+        appendResponse(task, text);
         this.store.appendTaskEvent(task.taskId, { type: 'assistant_text', text });
       }
     } else if (kind === 'agent_final_message') {
       const text = update.content?.type === 'text' ? update.content.text : '';
       if (text) {
-        task.finalAssistantChunks.push(text);
+        appendResponse(task, text, true);
         this.store.appendTaskEvent(task.taskId, { type: 'assistant_final', text });
       }
     } else if (kind === 'agent_thought_chunk') {
@@ -1469,7 +1436,7 @@ export class DeepSeekOrchestrator {
         this.store.appendTaskEvent(task.taskId, { type: 'thought', text: text.slice(0, 2000) });
       }
     } else if (kind === 'tool_call') {
-      const callId = update.toolCallId || `call-${task.toolOrder.length + 1}`;
+      const callId = update.toolCallId || `call-${task.toolCallCount + 1}`;
       if (Array.isArray(update.changedPaths)) {
         for (const filePath of update.changedPaths) {
           if (filePath) task.editedFiles.add(filePath);
@@ -1490,8 +1457,7 @@ export class DeepSeekOrchestrator {
         startedAt: task.lastEventAt,
         finishedAt: null,
       };
-      task.toolCalls.set(callId, record);
-      task.toolOrder.push(callId);
+      appendToolCall(task, record);
       this.store.appendTaskEvent(task.taskId, {
         type: 'tool_call',
         toolCallId: callId,
@@ -1622,14 +1588,7 @@ export class DeepSeekOrchestrator {
       if (task.usage) {
         session.lastUsage = task.usage;
       }
-      const imgCalls = [...task.toolCalls.values()].filter((c) => {
-        const t = (c.title || '').toLowerCase();
-        return t.includes('read_image')
-          || t.includes('screenshot')
-          || t.includes('windows_computer_use_snapshot')
-          || t === 'imageview';
-      }).length;
-      session.imageInteractions = (session.imageInteractions || 0) + imgCalls;
+      session.imageInteractions = (session.imageInteractions || 0) + task.imageCalls;
     }
 
     const finalizeErrors = [];
@@ -1648,7 +1607,7 @@ export class DeepSeekOrchestrator {
       if (task.worktree) {
         safeStep('worktree_record', () => {
           try {
-            this.worktrees.recordUsage(task, this.#formatTaskDetail(task).responseText);
+            this.worktrees.recordUsage(task, formatTaskDetail(task, this.executor, this.sessions.get(task.sessionId)).responseText);
           } catch (err) {
             task.worktree.metadataError = err.message;
             Object.assign(task.worktree, this.worktrees.inspect(task.worktree));
@@ -1668,13 +1627,13 @@ export class DeepSeekOrchestrator {
         error: task.error,
         durationSeconds: task.durationSeconds,
         usage: task.usage,
-        toolCallCount: task.toolOrder.length,
+        toolCallCount: task.toolCallCount,
         ...(task.worktree ? { worktree: task.worktree } : {}),
       }));
 
       if (finalizeErrors.length) task.finalizeErrors = [...finalizeErrors];
       safeStep('write_result', () => {
-        this.store.writeResult(task.taskId, this.#formatTaskDetail(task));
+        this.store.writeResult(task.taskId, formatTaskDetail(task, this.executor, this.sessions.get(task.sessionId)));
         task.resultPersisted = true;
       });
       if (finalizeErrors.length) task.finalizeErrors = [...finalizeErrors];
@@ -1756,7 +1715,7 @@ export class DeepSeekOrchestrator {
     const tasks = [
       ...sortedTasks.filter((t) => t.status === 'running'),
       ...sortedTasks.filter((t) => t.status !== 'running').slice(0, 30),
-    ].map((t) => this.#formatTaskBrief(t));
+    ].map((t) => formatTaskBrief(t, this.executor));
 
     const lockErrors = [];
     const list = manager => {
@@ -1779,138 +1738,6 @@ export class DeepSeekOrchestrator {
     this.snapshotRetryCount = 0;
     clearTimeout(this.snapshotRetryTimer);
     this.snapshotRetryTimer = null;
-  }
-
-  /** 任务摘要仅在指定上下文时公开文件指纹。 */
-  #formatTaskBrief(task) {
-    const duration =
-      task.status === 'running'
-        ? Number(((Date.now() - task.startedMs) / 1000).toFixed(2))
-        : task.durationSeconds;
-    const lastToolId = task.toolOrder.at(-1);
-    const lastTool = lastToolId ? task.toolCalls.get(lastToolId) : null;
-    return {
-      taskId: task.taskId,
-      ...(task.cancellation ? { cancellation: task.cancellation } : {}),
-      executor: this.executor,
-      ...task.metadata,
-      desktop: task.desktop,
-      sessionId: task.sessionId,
-      cwd: task.cwd,
-      baseCwd: task.baseCwd || task.cwd,
-      lockMode: task.lockMode || 'write',
-      ...(this.executor === 'codex' && task.sandbox ? { sandbox: task.sandbox } : {}),
-      isolation: task.isolation || 'none',
-      ...(task.contextFiles.length ? { contextFiles: task.contextFiles } : {}),
-      ...(task.worktree ? { worktree: task.worktree } : {}),
-      model: task.model,
-      reasoningEffort: task.reasoningEffort,
-      status: task.status,
-      stopReason: task.stopReason,
-      startedAt: task.startedAt,
-      finishedAt: task.finishedAt,
-      durationSeconds: duration,
-      eventCount: task.eventCount,
-      toolCallCount: task.toolOrder.length,
-      lastTool: lastTool ? { title: lastTool.title, status: lastTool.status } : null,
-      promptPreview: task.promptPreview,
-      error: task.error,
-      logPath: task.logPath,
-    };
-  }
-
-  /** 详情与摘要共用相同的上下文审计字段。 */
-  #formatTaskDetail(task) {
-    const isRunning = task.status === 'running';
-    const rawFinal = !isRunning && task.finalAssistantChunks?.length
-      ? task.finalAssistantChunks.join('\n\n')
-      : task.assistantChunks.join('');
-    const responseText = isRunning
-      ? (rawFinal.length <= MAX_RUNNING_RESPONSE_CHARS
-          ? rawFinal
-          : `... [运行中仅预览末尾 ${MAX_RUNNING_RESPONSE_CHARS} 字符] ...\n\n${rawFinal.slice(-MAX_RUNNING_RESPONSE_CHARS)}`)
-      : truncateText(rawFinal, MAX_INLINE_RESPONSE_CHARS);
-    const responseTruncated = isRunning
-      ? rawFinal.length > MAX_RUNNING_RESPONSE_CHARS
-      : rawFinal.length > MAX_INLINE_RESPONSE_CHARS;
-
-    const toolCalls = task.toolOrder.map((id) => {
-      const c = task.toolCalls.get(id);
-      return {
-        title: c.title,
-        kind: c.kind,
-        status: c.status,
-        input: c.inputPreview.slice(0, 160),
-        ...(c.status === 'failed' && c.outputPreview ? { errorOutput: c.outputPreview } : {}),
-      };
-    });
-
-    const codexDelegations = this.executor === 'dsh'
-      ? toolCalls.filter((t) => t.title.includes('collab_delegate') || t.title.includes('codex'))
-      : [];
-    const failedCalls = toolCalls.filter((t) => t.status === 'failed');
-    const editedFiles = [...(task.editedFiles || [])];
-    const recentLimit = isRunning ? 6 : 10;
-
-    const durationSeconds = isRunning
-      ? Number(((Date.now() - task.startedMs) / 1000).toFixed(2))
-      : task.durationSeconds;
-
-    return {
-      taskId: task.taskId,
-      ...(task.cancellation ? { cancellation: task.cancellation } : {}),
-      executor: this.executor,
-      ...task.metadata,
-      desktop: task.desktop,
-      sessionId: task.sessionId,
-      cwd: task.cwd,
-      baseCwd: task.baseCwd || task.cwd,
-      lockMode: task.lockMode || 'write',
-      ...(this.executor === 'codex' && task.sandbox ? { sandbox: task.sandbox } : {}),
-      isolation: task.isolation || 'none',
-      ...(task.contextFiles.length ? { contextFiles: task.contextFiles } : {}),
-      ...(task.worktree ? { worktree: task.worktree } : {}),
-      model: task.model,
-      reasoningEffort: task.reasoningEffort,
-      status: task.status,
-      stopReason: task.stopReason,
-      error: task.error,
-      ...(task.finalizeErrors?.length ? { finalizeErrors: task.finalizeErrors } : {}),
-      startedAt: task.startedAt,
-      finishedAt: task.finishedAt,
-      durationSeconds,
-      eventCount: task.eventCount,
-      usage: task.usage,
-      sessionHealth: (() => {
-        const s = this.sessions.get(task.sessionId);
-        return s
-          ? {
-              completedTasks: s.completedTasks || 0,
-              imageInteractions: s.imageInteractions || 0,
-              lastUsage: s.lastUsage || task.usage || null,
-            }
-          : null;
-      })(),
-      promptPreview: task.promptPreview,
-      responseText,
-      responseTruncated,
-      ...(task.thoughtTail ? { latestThought: task.thoughtTail.slice(-400) } : {}),
-      toolCallSummary: {
-        total: toolCalls.length,
-        failed: failedCalls.length,
-        ...(this.executor === 'dsh' ? { codexDelegations: codexDelegations.length } : {}),
-        ...(editedFiles.length ? { editedFiles: editedFiles.slice(0, 50) } : {}),
-        ...(failedCalls.length ? { failedCalls: failedCalls.slice(-10) } : {}),
-        recentCalls: toolCalls.slice(-recentLimit),
-      },
-      logPath: task.logPath,
-      ...(isRunning
-        ? {
-            nextActionHint:
-              `任务仍在后台执行。可调用 orch_tasks_wait 查询进度，或调用 ${this.executor}_task_control(action=cancel) 取消。`,
-          }
-        : {}),
-    };
   }
 
   #summarizeConfigOptions(configOptions) {
@@ -1956,14 +1783,15 @@ export class DeepSeekOrchestrator {
     return (record.executor || 'dsh') === this.executor;
   }
 
-  /** 仅裁剪已成功落盘的旧终态任务内存对象，后续查询会透明读取 .result.json */
+  /** 已落盘和写入失败的终态任务分别限额，避免磁盘故障耗尽内存。 */
   #pruneFinishedTasks() {
-    const limit = Math.max(0, Number(this.maxRetainedFinishedTasks) || 0);
-    const finished = [...this.tasks.values()]
-      .filter((t) => t.status !== 'running' && t.resultPersisted)
+    let persisted = Math.max(0, Number(this.maxRetainedFinishedTasks) || 0);
+    let failed = 50;
+    const finished = [...this.tasks.values()].reverse()
+      .filter(t => t.status !== 'running')
       .sort((a, b) => String(b.finishedAt || b.startedAt || '').localeCompare(String(a.finishedAt || a.startedAt || '')));
-    for (const stale of finished.slice(limit)) {
-      this.tasks.delete(stale.taskId);
+    for (const task of finished) {
+      if ((task.resultPersisted ? persisted-- : failed--) <= 0) this.tasks.delete(task.taskId);
     }
   }
 

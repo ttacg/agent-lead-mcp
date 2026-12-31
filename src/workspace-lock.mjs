@@ -12,6 +12,8 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 
+const INSTANCE_ID = crypto.randomUUID();
+
 /**
  * 将目录规范化为物理绝对路径，供比较与锁键使用。
  * @param {string} cwd 目标工作目录
@@ -159,6 +161,7 @@ export class WorkspaceLockManager {
     const lockFile = path.join(this.lockDir, `${hash}.lock.json`);
     const record = {
       pid: process.pid,
+      instanceId: INSTANCE_ID,
       taskId,
       sessionId,
       cwd: canonical,

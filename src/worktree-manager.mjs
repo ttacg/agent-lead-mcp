@@ -8,6 +8,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { publish } from './atomic-json.mjs';
@@ -19,15 +20,11 @@ import { resolveWorktreeGcEnabled } from './config.mjs';
 const TASK_ID_RE = /^task-[\da-f-]+$/i;
 
 /**
- * 执行 git 命令并返回标准输出（去除首尾空白）。
- * @param {string[]} args
- * @returns {string}
+ * 限制同步 Git 命令的等待时间与输出大小，原始模式保留分隔符。
  */
-function runGit(args, raw = false) {
+function runGit(args, raw = false, { timeout = 30_000, maxBuffer = 16 * 1024 * 1024 } = {}) {
   const result = execFileSync('git', args, {
-    encoding: 'utf8',
-    windowsHide: true,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], timeout, maxBuffer,
   });
   return raw ? result : result.trimEnd();
 }
@@ -37,8 +34,8 @@ const expiry = (date, days) => days ? new Date(Date.parse(date) + days * 8640000
 const same = (a,b) => pathKey(path.resolve(a)) === pathKey(path.resolve(b));
 const real = dir => fs.realpathSync.native(dir);
 
-function status(root, ignored = false) {
-  const fields = runGit(['-C', root, 'status', '--porcelain=v1', '-z', '--untracked-files=all',
+function status(root, ignored = false, runner = runGit) {
+  const fields = runner(['-C', root, 'status', '--porcelain=v1', '-z', '--untracked-files=all',
     '--ignore-submodules=none', ...(ignored ? ['--ignored'] : [])], true).split('\0');
   const entries = [];
   for (let i = 0; i < fields.length; i++) {
@@ -50,9 +47,9 @@ function status(root, ignored = false) {
   return entries;
 }
 
-function ancestor(dir, commit, ref) {
+function ancestor(dir, commit, ref, runner = runGit) {
   try {
-    runGit(['-C', dir, 'merge-base', '--is-ancestor', commit, ref]);
+    runner(['-C', dir, 'merge-base', '--is-ancestor', commit, ref]);
     return true;
   } catch (err) {
     if (err.status === 1) return false;
@@ -64,11 +61,20 @@ export class WorktreeManager {
   /**
    * @param {string} worktreesDir worktree 与元数据存放根目录（应在独立状态目录下）
    * @param {WorkspaceLockManager} [locks] 工作区互斥锁管理器
-   * @param {Function} [gitRunner] 可选的 git 执行函数（用于离线测试注入）
+   * @param {Function} [gitRunner] 可选的 Git 执行函数（用于离线测试注入）
+   * @param {{timeout?: number, maxBuffer?: number}} [gitOptions] 超时毫秒数与输出字节上限
    */
-  constructor(worktreesDir, locks = new WorkspaceLockManager(path.resolve(worktreesDir, '../locks')), gitRunner = runGit) {
+  constructor(worktreesDir, locks = new WorkspaceLockManager(path.resolve(worktreesDir, '../locks')), gitRunner = runGit, gitOptions = {}) {
     this.locks = locks;
-    this._runGit = gitRunner;
+    this._runGit = (args, raw = false) => {
+      try {
+        return gitRunner(args, raw, gitOptions);
+      } catch (err) {
+        if (err.code !== 'ETIMEDOUT') throw err;
+        const message = 'Git 命令超时（' + (gitOptions.timeout ?? 30_000) + ' ms）：' + err.message;
+        throw Object.assign(new Error(message, { cause: err }), { code: err.code });
+      }
+    };
     const resolved = path.resolve(worktreesDir);
     fs.mkdirSync(resolved, { recursive: true });
     this.worktreesDir = fs.realpathSync.native(resolved);
@@ -91,12 +97,12 @@ export class WorktreeManager {
     let repoRoot;
     try {
       repoRoot = fs.realpathSync.native(
-        path.resolve(runGit(['-C', baseCwd, 'rev-parse', '--show-toplevel'])),
+        path.resolve(this._runGit(['-C', baseCwd, 'rev-parse', '--show-toplevel'])),
       );
-      baseCommit ??= runGit(['-C', baseCwd, 'rev-parse', 'HEAD']);
+      baseCommit ??= this._runGit(['-C', baseCwd, 'rev-parse', 'HEAD']);
     } catch (error) {
       const err = new Error(
-        `目标目录 ${baseCwd} 不是包含有效 HEAD 提交的 Git 仓库，无法创建 worktree 隔离环境：${error?.stderr || error?.message || error}`,
+        `目标目录 ${baseCwd} 不是包含有效 HEAD 提交的 Git 仓库，无法创建 worktree 隔离环境：${error?.message || error}`,
       );
       err.code = 'WORKTREE_NOT_GIT_REPO';
       throw err;
@@ -110,7 +116,7 @@ export class WorktreeManager {
   inspectRepoStatus(cwd) {
     const base = this.#repoBase(cwd);
     try {
-      const entries = status(base.repoRoot);
+      const entries = status(base.repoRoot, false, this._runGit);
       return { ...base, dirty: entries.length > 0, entries };
     } catch (cause) {
       throw Object.assign(new Error(`无法检查仓库状态：${cause.message}`, { cause }), {
@@ -153,7 +159,7 @@ export class WorktreeManager {
       || fs.lstatSync(path.join(this.worktreesDir,taskId), { throwIfNoEntry: false })) throw new Error('Unsafe worktree destination');
     const base = this.#repoBase(cwd, baseCommit);
     let baseBranch = null;
-    try { baseBranch = runGit(['-C', base.repoRoot, 'symbolic-ref', '--quiet', 'HEAD']).replace(/^refs\/heads\//, ''); }
+    try { baseBranch = this._runGit(['-C', base.repoRoot, 'symbolic-ref', '--quiet', 'HEAD']).replace(/^refs\/heads\//, ''); }
     catch (err) { if (err.status !== 1) throw err; }
     const { repoRoot, relSubdir } = base;
     const safeExecutor = String(executor || 'agent').replace(/[^a-z0-9_-]/gi, '').toLowerCase() || 'agent';
@@ -171,10 +177,10 @@ export class WorktreeManager {
       throw new Error('工作树登记预检失败，请检查状态目录写入和硬链接权限：' + cause.message, { cause });
     }
     try {
-      runGit(['-C', repoRoot, 'worktree', 'add', '-b', branch, worktreeRoot, base.baseCommit]);
+      this._runGit(['-C', repoRoot, 'worktree', 'add', '-b', branch, worktreeRoot, base.baseCommit]);
     } catch (error) {
       throw new Error(
-        `创建 Git worktree 失败（repo=${repoRoot}, branch=${branch}）：${error?.stderr || error?.message || error}`,
+        `创建 Git worktree 失败（repo=${repoRoot}, branch=${branch}）：${error?.message || error}`,
       );
     }
 
@@ -212,8 +218,8 @@ export class WorktreeManager {
         const check = this.inspect(m);
         if (this.#verify(m, worktreeRoot, { checkEffectiveCwd: false }) || check.state !== 'clean' || check.headCommit !== base.baseCommit
           || this.#active(worktreeRoot)) throw new Error('Unsafe startup rollback');
-        runGit(['-C', repoRoot, 'worktree', 'remove', worktreeRoot]);
-        runGit(['-C', repoRoot, 'branch', '-d', branch]);
+        this._runGit(['-C', repoRoot, 'worktree', 'remove', worktreeRoot]);
+        this._runGit(['-C', repoRoot, 'branch', '-d', branch]);
       } catch (cause) {
         error.message += ' rollback failed ' + worktreeRoot + ' ' + branch + ': ' + cause.message;
       } finally {
@@ -225,7 +231,7 @@ export class WorktreeManager {
 
   inspect(meta) {
     const root = meta.worktreeRoot;
-    const git = (...args) => runGit(['-C', root, ...args]);
+    const git = (...args) => this._runGit(['-C', root, ...args]);
     const result = {
       inspectedAt: now(), exists: fs.existsSync(root), state: 'unknown', dirty: null,
       changedFiles: [], changedFilesCount: null, uncommittedFilesCount: null,
@@ -234,23 +240,23 @@ export class WorktreeManager {
     try {
       if (!/^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(meta.baseCommit)) throw new Error('Invalid base commit');
       result.headCommit = git('rev-parse', 'HEAD');
-      const entries = status(root, true);
+      const entries = status(root, true, this._runGit);
       const changes = entries.filter(e => e.status !== '!!');
-      const files = new Set(runGit(['-C', root, 'diff', '--name-only', '-z', meta.baseCommit, '--'], true)
+      const files = new Set(this._runGit(['-C', root, 'diff', '--name-only', '-z', meta.baseCommit, '--'], true)
         .split('\0').filter(Boolean));
       for (const e of changes) if (e.status === '??') files.add(e.path);
       result.diffStat = git('-c', 'core.quotePath=false', 'diff', '--stat', meta.baseCommit, '--');
       if (typeof meta.baseBranch === 'string' && meta.baseBranch) {
         const ref = 'refs/heads/' + meta.baseBranch;
         git('check-ref-format', ref);
-        if (!ancestor(root, meta.baseCommit, ref)) throw new Error('Base history changed');
-        result.mergeState = ancestor(root, result.headCommit, ref) ? 'merged' : 'unmerged';
+        if (!ancestor(root, meta.baseCommit, ref, this._runGit)) throw new Error('Base history changed');
+        result.mergeState = ancestor(root, result.headCommit, ref, this._runGit) ? 'merged' : 'unmerged';
       } else if (meta.baseBranch === null) {
         if (result.headCommit === meta.baseCommit) {
           result.mergeState = 'merged';
         } else {
-          const repoHead = runGit(['-C', meta.repoRoot, 'rev-parse', 'HEAD']);
-          result.mergeState = ancestor(root, result.headCommit, repoHead) ? 'merged' : 'unmerged';
+          const repoHead = this._runGit(['-C', meta.repoRoot, 'rev-parse', 'HEAD']);
+          result.mergeState = ancestor(root, result.headCommit, repoHead, this._runGit) ? 'merged' : 'unmerged';
         }
       }
       const ignored = entries.some(e => e.status === '!!');
@@ -290,24 +296,38 @@ export class WorktreeManager {
     return null;
   }
 
+  /** 巡检在锁外完成，进入短事务后重新读取并合并最新记录。 */
   recordUsage(task, summary) {
     const id = task.worktree.taskId;
-    const m = this.get(id);
-    if (!m || m.taskId !== id || !same(m.worktreeRoot, task.worktree.worktreeRoot)) throw new Error('INVALID_METADATA');
+    const readCurrent = () => {
+      const m = this.get(id);
+      if (!m || m.taskId !== id || !same(m.worktreeRoot, task.worktree.worktreeRoot)) throw new Error('INVALID_METADATA');
+      return m;
+    };
     const finished = task.status !== 'running';
-    const inspection = finished ? this.inspect(m) : null;
-    if (m.schemaVersion === 1 && m.worktreeId === id) {
-      const lastUsedAt = finished ? task.finishedAt : task.startedAt;
-      Object.assign(m, { lastTaskId: task.taskId, lastTaskStatus: task.status, lastUsedAt,
-        expiresAt: expiry(lastUsedAt, m.ttlDays), lastInspection: inspection });
-      if (finished) {
-        m.summary = (summary || '').slice(0, 500);
-        m.changedFiles = inspection.changedFiles;
-        m.changedFilesCount = inspection.changedFilesCount;
+    const inspection = finished ? this.inspect(readCurrent()) : null;
+    const lastUsedAt = finished ? task.finishedAt : task.startedAt;
+    const gate = new DatabaseSync(this.worktreesDir + '.usage.sqlite');
+    try {
+      gate.exec('PRAGMA busy_timeout=3000; BEGIN IMMEDIATE');
+      const m = readCurrent();
+      const completing = finished && m.lastTaskId === task.taskId && m.lastTaskStatus === 'running';
+      if (m.schemaVersion === 1 && m.worktreeId === id &&
+          (completing || Date.parse(lastUsedAt) >= Date.parse(m.lastUsedAt))) {
+        Object.assign(m, { lastTaskId: task.taskId, lastTaskStatus: task.status, lastUsedAt,
+          expiresAt: expiry(lastUsedAt, m.ttlDays), lastInspection: inspection });
+        if (finished) {
+          m.summary = (summary || '').slice(0, 500);
+          m.changedFiles = inspection.changedFiles;
+          m.changedFilesCount = inspection.changedFilesCount;
+        }
+        publish(this.#metaPath(id), m);
       }
-      publish(this.#metaPath(id), m);
+      gate.exec('COMMIT');
+      Object.assign(task.worktree, m, inspection);
+    } finally {
+      gate.close();
     }
-    Object.assign(task.worktree, m, inspection);
   }
 
   #active(root) {
@@ -327,26 +347,28 @@ export class WorktreeManager {
     return false;
   }
 
-  #verify(m, root, { checkEffectiveCwd = true } = {}) {
+  #verify(m, root, { checkEffectiveCwd = true, recovered = false } = {}) {
     const { repoRoot, baseCwd, effectiveCwd, branch, executor, taskId } = m;
     if (![repoRoot,baseCwd,effectiveCwd].every(p => typeof p === 'string' && path.isAbsolute(p))
-      || !same(real(this.worktreesDir), this.worktreesDir) || !same(real(root), root)
+      || !same(real(this.worktreesDir), this.worktreesDir) || (!recovered && !same(real(root), root))
       || !same(real(repoRoot), repoRoot) || !same(real(baseCwd), baseCwd)
-      || (checkEffectiveCwd && !same(real(effectiveCwd), effectiveCwd))
+      || (!recovered && checkEffectiveCwd && !same(real(effectiveCwd), effectiveCwd))
       || !(same(repoRoot,baseCwd) || isWithinDirectory(repoRoot,baseCwd))
       || !same(effectiveCwd, path.join(root,path.relative(repoRoot,baseCwd)))
-      || !same(runGit(['-C',repoRoot,'rev-parse','--show-toplevel']), repoRoot)
-      || !same(runGit(['-C',root,'rev-parse','--show-toplevel']), root)
-      || !same(real(runGit(['-C',root,'rev-parse','--path-format=absolute','--git-common-dir'])),
-        real(runGit(['-C',repoRoot,'rev-parse','--path-format=absolute','--git-common-dir'])))
+      || !same(this._runGit(['-C',repoRoot,'rev-parse','--show-toplevel']), repoRoot)) return 'PATH_MISMATCH';
+    if (!/^[a-z0-9_-]+$/.test(executor) || branch !== 'agent/' + executor + '-' + taskId
+      || m.baseBranch === branch) return 'BRANCH_MISMATCH';
+    if (recovered) return this.#isDeregisteredEmptyDir(repoRoot, root) ? null : 'PATH_MISMATCH';
+    if (!same(this._runGit(['-C',root,'rev-parse','--show-toplevel']), root)
+      || !same(real(this._runGit(['-C',root,'rev-parse','--path-format=absolute','--git-common-dir'])),
+        real(this._runGit(['-C',repoRoot,'rev-parse','--path-format=absolute','--git-common-dir'])))
       || !fs.lstatSync(path.join(root,'.git')).isFile()) return 'PATH_MISMATCH';
-    const registry = runGit(['-C',repoRoot,'worktree','list','--porcelain','-z'],true)
+    const registry = this._runGit(['-C',repoRoot,'worktree','list','--porcelain','-z'],true)
       .split('\0\0').map(r => r.split('\0')).find(r => r[0].startsWith('worktree ') && same(r[0].slice(9),root));
     if (!registry || registry.some(x => /^locked|^prunable/.test(x))) return 'PATH_MISMATCH';
-    if (!/^[a-z0-9_-]+$/.test(executor) || branch !== 'agent/' + executor + '-' + taskId
-      || m.baseBranch === branch || !registry.includes('branch refs/heads/' + branch)
-      || runGit(['-C',root,'symbolic-ref','HEAD']) !== 'refs/heads/' + branch) return 'BRANCH_MISMATCH';
-    const flags = runGit(['-C',root,'ls-files','-v','-z'],true);
+    if (!registry.includes('branch refs/heads/' + branch)
+      || this._runGit(['-C',root,'symbolic-ref','HEAD']) !== 'refs/heads/' + branch) return 'BRANCH_MISMATCH';
+    const flags = this._runGit(['-C',root,'ls-files','-v','-z'],true);
     if (/(^|\0)[a-zS] /.test(flags)) return 'INSPECTION_FAILED';
     return null;
   }
@@ -354,9 +376,11 @@ export class WorktreeManager {
   #review(id, { inspect, expiredOnly, owner, force, rollback } = {}) {
     const reasons = new Set();
     const root = path.join(this.worktreesDir,id);
-    let m, check, expired = false;
+    let m, check, expired = false, recovered = false;
     try {
       m = this.get(id);
+      // 恢复标记只能来自本次巡检，不能信任磁盘上的同名字段。
+      if (m) delete m.recoveredFromPartialCleanup;
       if (!m || m.taskId !== id || !m.worktreeRoot || m.kept !== true || !m.executor) reasons.add('INVALID_METADATA');
       if (m?.schemaVersion !== 1) reasons.add('LEGACY_UNVERIFIED');
       else if (m.worktreeId !== id || typeof m.pinned !== 'boolean' || !Number.isInteger(m.ttlDays)
@@ -373,9 +397,13 @@ export class WorktreeManager {
       if (!inspect) reasons.add('NOT_INSPECTED');
       else if (!reasons.has('PATH_MISMATCH') && !reasons.has('INVALID_METADATA')
         && !(expiredOnly && (reasons.has('LEGACY_UNVERIFIED') || !expired))) {
-        const mismatch = this.#verify(m,root);
+        const stat = fs.lstatSync(root, { throwIfNoEntry: false });
+        recovered = m.schemaVersion === 1 && (!stat || (stat.isDirectory() && !stat.isSymbolicLink() && !fs.readdirSync(root).length));
+        const mismatch = this.#verify(m, root, { recovered });
         if (mismatch) reasons.add(mismatch);
-        else {
+        else if (recovered) {
+          if (rollback && m.lastTaskId) reasons.add('INVALID_METADATA');
+        } else {
           check = this.inspect(m);
           if (check.state === 'unknown') reasons.add('INSPECTION_FAILED');
           if (!force && check.dirty) {
@@ -389,9 +417,9 @@ export class WorktreeManager {
             if (check.mergeState === 'unknown') reasons.add('UNKNOWN_BASE');
             if (check.mergeState === 'unmerged') reasons.add('UNMERGED_COMMITS');
           }
-          if (this.#active(root) || this.locks.listActiveLocks().some(l => l.taskId !== owner &&
-            directoriesOverlap(pathKey(root),pathKey(l.cwd)))) reasons.add('ACTIVE_LOCK');
         }
+        if (this.#active(root) || this.locks.listActiveLocks().some(l => l.taskId !== owner &&
+          directoriesOverlap(pathKey(root),pathKey(l.cwd)))) reasons.add('ACTIVE_LOCK');
       }
     } catch (err) {
       reasons.add(m ? 'INSPECTION_FAILED' : 'INVALID_METADATA');
@@ -400,6 +428,7 @@ export class WorktreeManager {
     return { ...m, worktreeId: id, exists: fs.existsSync(root), expired, pinned: m?.pinned === true,
       state: check?.state || 'unknown', mergeState: check?.mergeState || 'unknown',
       ...(check ? { lastInspection: check } : {}),
+      ...(recovered && !reasons.size ? { recoveredFromPartialCleanup: true } : {}),
       cleanupEligible: !reasons.size, protectionReasons: [...reasons] };
   }
 
@@ -409,22 +438,16 @@ export class WorktreeManager {
       .sort((a,b) => String(b.createdAt).localeCompare(String(a.createdAt)));
   }
 
-  /** 判断目标是否已从 Git worktree 列表注销，且本地仅剩空目录。 */
+  /** 仅接受缺失或真实空目录，且必须从有效的 Git 列表确认注销。 */
   #isDeregisteredEmptyDir(repoRoot, root) {
-    try {
-      if (!fs.existsSync(root)) return false;
-      const lst = fs.lstatSync(root);
-      if (lst.isSymbolicLink() || !lst.isDirectory()) return false;
-      if (fs.readdirSync(root).length > 0) return false;
-      const listed = this._runGit(['-C', repoRoot, 'worktree', 'list', '--porcelain', '-z'], true);
-      const stillRegistered = listed
-        .split('\0\0')
-        .map((r) => r.split('\0'))
-        .some((fields) => fields[0]?.startsWith('worktree ') && same(fields[0].slice(9), root));
-      return !stillRegistered;
-    } catch {
-      return false;
-    }
+    const stat = fs.lstatSync(root, { throwIfNoEntry: false });
+    if (stat && (stat.isSymbolicLink() || !stat.isDirectory() || !same(real(root), root) || fs.readdirSync(root).length)) return false;
+    const listed = this._runGit(['-C', repoRoot, 'worktree', 'list', '--porcelain', '-z'], true);
+    return listed.startsWith('worktree ') && listed.endsWith('\0\0') &&
+      listed.split('\0\0').filter(Boolean).every(record => {
+        const field = record.split('\0', 1)[0];
+        return field.startsWith('worktree ') && path.isAbsolute(field.slice(9)) && !same(field.slice(9), root);
+      });
   }
 
   cleanup({ taskId, deleteBranch = false, force = false, expiredOnly = false, dryRun = false }, rollback = false) {
@@ -432,35 +455,41 @@ export class WorktreeManager {
     const meta = this.get(taskId);
     const root = path.join(this.worktreesDir,taskId);
     if (!meta) throw new Error('未找到任务 ' + taskId + ' 的 worktree 记录。');
-    if (!meta.worktreeRoot || !same(root,meta.worktreeRoot) || !same(real(root),root)) {
+    const stat = fs.lstatSync(root, { throwIfNoEntry: false });
+    if (!meta.worktreeRoot || !same(root,meta.worktreeRoot) || (stat && (stat.isSymbolicLink() || !same(real(root),root)))) {
       throw Object.assign(new Error('PATH_MISMATCH'), { code: 'WORKTREE_PATH_OUT_OF_BOUNDS' });
     }
     const owner = 'cleanup-' + randomUUID();
-    this.locks.acquire({ taskId: owner, cwd: root, mode: 'write' });
+    // 缺失目录无法规范化，锁住父目录以阻止并发重建或使用。
+    this.locks.acquire({ taskId: owner, cwd: stat ? root : this.worktreesDir, mode: 'write' });
     try {
       const review = this.#review(taskId, { owner, inspect: true, expiredOnly, rollback, force });
       if (dryRun) return review;
-      if (!review.cleanupEligible) throw Object.assign(new Error(review.protectionReasons.join(', ')), {
+      if (!review.cleanupEligible) throw Object.assign(new Error([...review.protectionReasons, review.lastInspection?.error].filter(Boolean).join(', ')), {
         code: review.protectionReasons.includes('DIRTY_WORKTREE') ? 'WORKTREE_DIRTY_CLEANUP_REFUSED' : 'WORKTREE_PROTECTED',
         protectionReasons: review.protectionReasons,
       });
       const { repoRoot, worktreeRoot, branch } = review;
-      let result;
-      try {
-        this._runGit(['-C', repoRoot, 'worktree','remove', ...(force ? ['--force'] : []), root]);
-        result = { taskId, repoRoot, worktreeRoot, branch, worktreeRemoved: true, branchDeleted: false };
-      } catch (err) {
-        if (!this.#isDeregisteredEmptyDir(repoRoot, root)) throw err;
-        // Windows 上进程占用句柄可能让 git worktree remove 在清空并注销后删空目录失败。
-        try { fs.rmdirSync(root); } catch { /* 句柄仍被占用时允许继续回收分支与元数据。 */ }
-        const emptyDirRemaining = fs.existsSync(root);
-        result = {
-          taskId, repoRoot, worktreeRoot, branch,
-          worktreeRemoved: !emptyDirRemaining,
-          worktreeDeregistered: true,
-          ...(emptyDirRemaining ? { emptyDirRemaining: true, removeWarning: err.message } : {}),
-          branchDeleted: false,
-        };
+      const result = { taskId, repoRoot, worktreeRoot, branch, worktreeRemoved: true, branchDeleted: false };
+      let warning;
+      if (review.recoveredFromPartialCleanup) {
+        result.recoveredFromPartialCleanup = true;
+      } else {
+        try {
+          this._runGit(['-C', repoRoot, 'worktree','remove', ...(force ? ['--force'] : []), root]);
+        } catch (err) {
+          if (err.code === 'ETIMEDOUT' || err.code === 'ENOBUFS' || !this.#isDeregisteredEmptyDir(repoRoot, root)) throw err;
+          warning = err.message;
+        }
+      }
+      if (warning || result.recoveredFromPartialCleanup) {
+        result.worktreeDeregistered = true;
+        try { fs.rmdirSync(root); } catch (err) {
+          if (err.code !== 'ENOENT') {
+            if (!this.#isDeregisteredEmptyDir(repoRoot, root)) throw err;
+            Object.assign(result, { worktreeRemoved: false, emptyDirRemaining: true, removeWarning: warning || err.message });
+          }
+        }
       }
       if (deleteBranch) {
         try {

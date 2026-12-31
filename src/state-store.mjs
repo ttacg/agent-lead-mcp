@@ -92,6 +92,21 @@ export class StateStore {
     return null;
   }
 
+  /** 优先采用正式结果，快照不在运行时才用终态日志补缺。 */
+  readTaskRecord(taskId, matcher = () => true) {
+    const result = this.readResult(taskId);
+    if (result && matcher(result)) return result;
+    const observed = this.readSnapshot()?.tasks?.find(t => t.taskId === taskId && matcher(t));
+    if (observed?.status === 'running') return observed;
+    // 快照可含旧式任务标识，仅在访问日志路径前校验文件名。
+    if (typeof taskId !== 'string' || !/^task-[\da-f-]+$/i.test(taskId)) return observed ?? null;
+    const terminal = this.readTerminalEvent(taskId);
+    if (!terminal || !matcher(terminal)) return observed ?? null;
+    // 读取日志期间，写入方可能已完成结果文件的原子替换。
+    const latest = this.readResult(taskId);
+    return latest && matcher(latest) ? latest : terminal;
+  }
+
   readResult(taskId) {
     if (typeof taskId !== 'string' || !/^task-[\da-f-]+$/i.test(taskId)) return null;
     try {

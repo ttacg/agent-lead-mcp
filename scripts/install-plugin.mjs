@@ -10,6 +10,7 @@
  * - --codex-bin / --opencode-bin 保留裸命令名，不对裸命令名执行 path.resolve。
  */
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -198,7 +199,8 @@ if (values.remove) {
   process.exit(0);
 }
 
-if (fs.existsSync(targetDir)) {
+const upgrading = !!fs.lstatSync(targetDir, { throwIfNoEntry: false });
+if (upgrading) {
   assertSafeManagedTarget(targetDir);
   assertSafeInstallTree(sourcePluginDir, targetDir);
   if (!values.force) {
@@ -227,21 +229,28 @@ function copyDir(src, dst) {
 }
 
 if (!values['dry-run']) {
-  copyDir(sourcePluginDir, targetDir);
-  const configTarget = path.join(targetDir, 'mcp_config.json');
-  const markerTarget = path.join(targetDir, MANAGED_MARKER);
-  assertSafeTargetPath(configTarget, 'file');
-  assertSafeTargetPath(markerTarget, 'file');
-  fs.writeFileSync(
-    configTarget,
-    JSON.stringify(renderedMcpConfig, null, 2) + '\n',
-    'utf8',
-  );
-  fs.writeFileSync(
-    markerTarget,
-    JSON.stringify({ managedBy: 'agent-lead-mcp', version: PACKAGE_VERSION, pluginName, serverName }, null, 2) + '\n',
-    'utf8',
-  );
+  fs.mkdirSync(pluginsRoot, { recursive: true });
+  const staging = path.join(pluginsRoot, '.' + pluginName + '.staging-' + randomUUID());
+  const backup = path.join(pluginsRoot, '.' + pluginName + '.bak-' + randomUUID());
+  fs.mkdirSync(staging);
+  try {
+    // 先完整渲染临时目录，正式路径上只发布已就绪的插件。
+    copyDir(sourcePluginDir, staging);
+    fs.writeFileSync(path.join(staging, 'mcp_config.json'), JSON.stringify(renderedMcpConfig, null, 2) + '\n');
+    const marker = { managedBy: 'agent-lead-mcp', version: PACKAGE_VERSION, pluginName, serverName };
+    fs.writeFileSync(path.join(staging, MANAGED_MARKER), JSON.stringify(marker, null, 2) + '\n');
+    if (upgrading) fs.renameSync(targetDir, backup);
+    try {
+      fs.renameSync(staging, targetDir);
+    } catch (error) {
+      // 若恢复也失败，保留备份供人工恢复。
+      if (upgrading) fs.renameSync(backup, targetDir);
+      throw error;
+    }
+    if (upgrading) fs.rmSync(backup, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
 }
 
 console.log(JSON.stringify({

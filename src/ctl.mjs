@@ -11,6 +11,7 @@
  *   node src/ctl.mjs worktree cleanup <taskId|--expired> [--dry-run] [--json]
  */
 
+import { createInterface } from 'node:readline';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -88,10 +89,7 @@ function manage() {
 
 function cancel() {
   if (rest.length || (json && !targetId)) throw new Error('Expected explicit taskId');
-  const readTask = (taskId) => {
-    const record = store.readResult(taskId) || store.readSnapshot()?.tasks?.find((t) => t.taskId === taskId);
-    return record && belongsToExecutor(record) ? record : null;
-  };
+  const readTask = taskId => store.readTaskRecord(taskId, belongsToExecutor);
   const id = targetId || store.readSnapshot()?.tasks?.find((t) => belongsToExecutor(t) && t.status === 'running')?.taskId;
   if (!id) throw new Error('Task not found');
   const taskBefore = readTask(id);
@@ -146,14 +144,15 @@ function printStatus() {
   }
 }
 
-function printLog(taskId) {
+async function printLog(taskId) {
   const logFile = store.taskLogPath(taskId);
   if (!fs.existsSync(logFile)) {
     console.error(`未找到任务日志：${logFile}`);
     process.exit(1);
   }
-  const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean);
-  for (const line of lines) {
+  const lines = createInterface({ input: fs.createReadStream(logFile, 'utf8'), crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (!line) continue;
     try {
       const ev = JSON.parse(line);
       if (ev.type === 'assistant_text' || ev.type === 'assistant_final') {
@@ -176,20 +175,11 @@ async function watch(taskId) {
   console.log('按 Ctrl+C 退出实时监控...');
   let misses = 0;
   while (true) {
-    const snap = store.readSnapshot();
-    const scopedTasks = (snap?.tasks || []).filter(belongsToExecutor);
-    const task = taskId
-      ? scopedTasks.find((t) => t.taskId === taskId)
-      : scopedTasks.find((t) => t.status === 'running') || scopedTasks[0];
+    const scopedTasks = taskId ? [] : (store.readSnapshot()?.tasks || []).filter(belongsToExecutor);
+    const id = taskId || (scopedTasks.find(t => t.status === 'running') || scopedTasks[0])?.taskId;
+    const task = id && store.readTaskRecord(id, belongsToExecutor);
     if (!task) {
       if (taskId) {
-        const persisted = store.readResult(taskId);
-        if (persisted && belongsToExecutor(persisted)) {
-          console.log(
-            `[${new Date().toLocaleTimeString()}] ${persisted.taskId} | 状态=${persisted.status} | 耗时=${persisted.durationSeconds}s | 事件=${persisted.eventCount}`,
-          );
-          break;
-        }
         misses += 1;
         if (misses >= 3) {
           console.error(`未找到 ${executor} 任务记录：${taskId}`);
@@ -202,7 +192,7 @@ async function watch(taskId) {
       misses = 0;
       const last = task.lastTool ? `${task.lastTool.title}(${task.lastTool.status})` : '无';
       console.log(
-        `[${new Date().toLocaleTimeString()}] ${task.taskId} | 状态=${task.status} | 耗时=${task.durationSeconds}s | 事件=${task.eventCount} | 工具=${task.toolCallCount} | 最近=${last}`,
+        `[${new Date().toLocaleTimeString()}] ${task.taskId} | 状态=${task.status} | 耗时=${task.durationSeconds}s | 事件=${task.eventCount} | 工具=${task.toolCallCount ?? task.toolCallSummary?.total ?? 0} | 最近=${last}`,
       );
       if (taskId && task.status !== 'running') {
         break;
@@ -227,7 +217,7 @@ if (action === 'worktree' || action === 'cancel') {
     console.error('请提供 taskId：node src/ctl.mjs log <taskId>');
     process.exit(1);
   }
-  printLog(targetId);
+  await printLog(targetId);
 } else if (action === 'watch') {
   await watch(targetId);
 } else {
