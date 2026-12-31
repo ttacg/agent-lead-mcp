@@ -248,9 +248,9 @@ Be aware of the exact guarantees enforced by the code (details in [SECURITY.md](
 
 | Mode | Actual Enforcement |
 |---|---|
-| Codex `sandbox` omitted (`native`) | **Inherits your local Codex configuration.** No `sandboxPolicy` or `approvalPolicy` is injected. Never assume offline/sandboxed unless specified. |
+| Codex `sandbox` omitted (`native`) | **Inherits your local Codex configuration** (default recommended mode for routine coding and test runs). No `sandboxPolicy` or `approvalPolicy` is injected. Never assume offline/sandboxed unless specified. |
 | Codex `sandbox: "read-only"` | Explicitly requests `readOnly` sandbox and acquires a shared read lock. |
-| Codex `sandbox: "workspace-write"` | Explicitly requests `workspaceWrite` scoped to `cwd` (plus validated `writable_roots`). `network_access` and `writable_roots` reset on each turn. |
+| Codex `sandbox: "workspace-write"` | Explicitly requests `workspaceWrite` scoped to `cwd` (plus validated `writable_roots`) while excluding system temp dirs (`excludeTmpdirEnvVar` / `excludeSlashTmp`), which may affect tests or builds that rely on `%TEMP%`/`/tmp`. `network_access` and `writable_roots` reset on each turn. |
 | OpenCode `access: "read"` | Acquires a shared read lock and prepends an **advisory** read-only prompt instruction. **Not** an OS-level sandbox. Forbidden with `isolation: "worktree"`. |
 | OpenCode default (`access` omitted / `"write"`) | Inherits your local OpenCode model, effort, and native tool permission rules. Only interactive `session/request_permission` callbacks (triggered by your local `ask` rules) are denied by default because the MCP server runs unattended. |
 | Legacy DSH `access: "read"` | Acquires a shared read lock, prepends the advisory read-only prompt instruction, and denies extra permission requests even under `DSH_PERMISSION_MODE=danger-full-access`. |

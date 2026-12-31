@@ -6,7 +6,7 @@
 
 1. **Default Codex Mode (`sandbox` omitted → `native`)**
    - When `sandbox` is omitted on a new Codex task, the server does **not** inject `sandboxPolicy` or `approvalPolicy`; your local Codex configuration governs network access, approvals, and writable roots.
-   - To enforce explicit sandboxing, pass `sandbox: "read-only"` or `sandbox: "workspace-write"` explicitly.
+   - To enforce explicit sandboxing, pass `sandbox: "read-only"` or `sandbox: "workspace-write"` explicitly. Note that `sandbox: "workspace-write"` also sets `excludeTmpdirEnvVar: true` and `excludeSlashTmp: true` (blocking `%TEMP%`/`/tmp`), so routine coding and test runs should omit `sandbox` to inherit your local native configuration unless you intentionally need to tighten writable boundaries.
    - Only known desktop-control entry points (`computer_use`, bundled computer-use plugins, and `cua_repl`) are disabled on non-desktop tasks; other third-party MCP servers or plugins configured in your Codex profile remain governed by your local setup.
 
 2. **OpenCode ACP Read-Only Mode (`access: "read"`)**

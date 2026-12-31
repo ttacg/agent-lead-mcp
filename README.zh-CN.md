@@ -249,9 +249,9 @@ orch_worktree({ "action": "cleanup", "task_id": "task-ui", "delete_branch": true
 
 | 模式 | 实际约束语义 |
 |---|---|
-| Codex 省略 `sandbox`（`native`） | **继承本机原生 Codex 配置**，不注入 `sandboxPolicy` 或 `approvalPolicy`。未显式传参时切勿假定任务断网或受沙箱限制。 |
+| Codex 省略 `sandbox`（`native`） | **继承本机原生 Codex 配置**（常规开发与跑测试任务的默认推荐模式），不注入 `sandboxPolicy` 或 `approvalPolicy`。未显式传参时切勿假定任务断网或受沙箱限制。 |
 | Codex `sandbox: "read-only"` | 显式请求 `readOnly` 沙箱并获取共享读锁。 |
-| Codex `sandbox: "workspace-write"` | 显式请求限于 `cwd`（及经校验的 `writable_roots`）的写入策略；`network_access` 与额外写目录每轮重置。 |
+| Codex `sandbox: "workspace-write"` | 显式请求限于 `cwd`（及经校验的 `writable_roots`）的写入策略，同时排除系统临时目录（`excludeTmpdirEnvVar` / `excludeSlashTmp`），可能影响依赖 `%TEMP%`/`/tmp` 的测试或构建；`network_access` 与额外写目录每轮重置。 |
 | OpenCode `access: "read"` | 获取共享读锁并注入**协作级**只读提示约束。**不是** OS 级只读沙箱；禁与 `isolation: "worktree"` 混用。 |
 | OpenCode 默认模式（省略 `access` 或 `"write"`） | 完整继承你本机的 OpenCode 模型、推理强度与原生工具权限规则；仅当本机规则触发需人工确认的交互式 `session/request_permission` 回调时，因后台无人值守默认不自动审批（返回取消），本机已放行的常规工作区操作不受限制。 |
 | 旧版 DSH `access: "read"` | 获取共享读锁、注入协作级只读提示，并在 `DSH_PERMISSION_MODE=danger-full-access` 下仍拒绝额外权限申请。 |

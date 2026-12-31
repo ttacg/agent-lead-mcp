@@ -7,7 +7,7 @@ description: Orchestrate Codex App Server and OpenCode (ACP) tasks with workspac
 
 ## Codex (`codex_task_run` / `codex_task_control` / `codex_session`)
 - Provide an absolute `cwd`, clear goal, scope, and acceptance criteria.
-- Pass `sandbox="read-only"` for investigation or independent code review. Omitting `sandbox` inherits the local native Codex configuration.
+- For routine coding and test runs, omit `sandbox` to inherit the local native Codex configuration. Pass `sandbox="read-only"` for investigation or independent code review. Pass `sandbox="workspace-write"` only when explicitly tightening writable boundaries (it enables `excludeTmpdirEnvVar` / `excludeSlashTmp`, blocking system temp dirs and potentially affecting tests/builds that rely on `os.tmpdir()`).
 - Resume an existing thread by passing `session_id` (omitting `cwd` and `sandbox` inherits the saved binding safely without escalating permissions).
 - Use `codex_session` with `action="models"` or `action="capabilities"` to inspect available models, reasoning efforts, plugins, and MCP tools.
 - Pass `context_files` when handing over reference specs or requirements so SHA-256 integrity is verified before execution.
