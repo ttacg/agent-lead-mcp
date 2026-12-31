@@ -128,6 +128,7 @@ export class CodexClient {
     fs.mkdirSync(this.threadDir, { recursive: true });
     this.threads = new Map();
     this.turns = new Map();
+    this.catalogPromise = null;
     this.onSessionUpdate = onSessionUpdate;
     this.rpc = new DshAcpClient({
       executable: resolveCodexExecutable({ executable }),
@@ -165,15 +166,24 @@ export class CodexClient {
 
   async #catalog() {
     if (this.catalog) return this.catalog;
-    const models = [];
-    let cursor = null;
-    do {
-      const page = await this.rpc.request('model/list', { cursor, limit: 100 }, { timeoutMs: CONTROL_RPC_TIMEOUT_MS });
-      models.push(...page.data);
-      cursor = page.nextCursor;
-    } while (cursor);
-    this.catalog = models;
-    return models;
+    if (this.catalogPromise) return this.catalogPromise;
+    // 并发冷启动时复用同一分页拉取请求，失败后清空以允许后续重试
+    this.catalogPromise = (async () => {
+      const models = [];
+      let cursor = null;
+      do {
+        const page = await this.rpc.request('model/list', { cursor, limit: 100 }, { timeoutMs: CONTROL_RPC_TIMEOUT_MS });
+        models.push(...page.data);
+        cursor = page.nextCursor;
+      } while (cursor);
+      this.catalog = models;
+      return models;
+    })();
+    try {
+      return await this.catalogPromise;
+    } finally {
+      this.catalogPromise = null;
+    }
   }
 
   async models() {

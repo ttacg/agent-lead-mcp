@@ -120,17 +120,53 @@ async function waitMultipleTasks({ tasks, full, mode = 'any', waitSeconds = 60 }
   if (!['any', 'all'].includes(mode)) {
     throw new Error(`非法 mode：${mode}（仅支持 any 或 all）。`);
   }
-  const normalized = tasks.map((item, idx) => {
-    const exec = item?.executor ?? 'codex';
-    const taskId = item?.task_id ?? item?.taskId;
-    if (exec !== 'codex' && !(dsh && exec === prefix)) {
-      throw new Error(`tasks[${idx}].executor 不可用。`);
+  let codexSnapLoaded = false;
+  let codexSnap = null;
+  let dshSnapLoaded = false;
+  let dshSnap = null;
+  const getCodexSnap = () => {
+    if (!codexSnapLoaded) {
+      codexSnapLoaded = true;
+      try { codexSnap = codex.store.readSnapshot(); } catch { codexSnap = null; }
     }
-    if (typeof taskId !== 'string' || !taskId.trim()) {
+    return codexSnap;
+  };
+  const getDshSnap = () => {
+    if (!dshSnapLoaded) {
+      dshSnapLoaded = true;
+      try { dshSnap = dsh ? dsh.store.readSnapshot() : null; } catch { dshSnap = null; }
+    }
+    return dshSnap;
+  };
+
+  const normalized = tasks.map((item, idx) => {
+    const rawTaskId = item?.task_id ?? item?.taskId;
+    if (typeof rawTaskId !== 'string' || !rawTaskId.trim()) {
       throw new Error(`tasks[${idx}].task_id 不能为空。`);
     }
+    const taskId = rawTaskId.trim();
     if (item.cursor !== undefined && typeof item.cursor !== 'string') throw new Error('cursor 必须是字符串');
-    return { executor: exec, taskId: taskId.trim(), cursor: item.cursor, target: exec === 'codex' ? codex : dsh };
+
+    let exec;
+    if (item?.executor !== undefined) {
+      exec = item.executor;
+      if (exec !== 'codex' && !(dsh && exec === prefix)) {
+        throw new Error(`tasks[${idx}].executor 不可用。`);
+      }
+    } else if (!dsh) {
+      exec = 'codex';
+    } else if (item.cursor && item.cursor.startsWith(`${prefix}/${taskId}/`)) {
+      exec = prefix;
+    } else if (item.cursor && item.cursor.startsWith(`codex/${taskId}/`)) {
+      exec = 'codex';
+    } else if (codex.hasTask(taskId, getCodexSnap())) {
+      exec = 'codex';
+    } else if (dsh.hasTask(taskId, getDshSnap())) {
+      exec = prefix;
+    } else {
+      exec = 'codex';
+    }
+    return { executor: exec, taskId, cursor: item.cursor, target: exec === 'codex' ? codex : dsh };
   });
 
   if (waitSeconds !== undefined && waitSeconds !== null && (typeof waitSeconds !== 'number' || !Number.isFinite(waitSeconds))) {

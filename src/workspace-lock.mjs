@@ -71,6 +71,14 @@ export class WorkspaceLockManager {
     this.held = new Map();
   }
 
+  /** 判断当前进程是否仍持有指定任务的任意锁（兼容主锁已释放、额外目录锁残留的多键场景） */
+  #hasHeldTask(taskId) {
+    for (const entry of this.held.values()) {
+      if (entry.taskId === taskId) return true;
+    }
+    return false;
+  }
+
   /**
    * 尝试为任务获取指定目录的读写锁（mode: 'read' | 'write'，默认 'write'）。
    * 若存在不兼容的重叠目录占用，抛出带有 code='WORKSPACE_BUSY' 的错误。
@@ -83,13 +91,17 @@ export class WorkspaceLockManager {
     // Checking directory overlap and publishing the lease must be atomic across
     // processes, including tasks targeting different paths in the same tree.
     return this.#gate(() => {
-      if (this.held.has(taskId)) throw new Error('WORKSPACE_BUSY: duplicate task');
+      if (this.#hasHeldTask(taskId)) throw new Error('WORKSPACE_BUSY: duplicate task');
       try {
         const primary = this.#acquire({ taskId, sessionId, cwd, mode, executor });
         for (const root of roots) this.#acquire({ taskId, sessionId, cwd: root, mode, executor });
         return primary;
       } catch (error) {
-        this.release(taskId);
+        try {
+          this.release(taskId);
+        } catch (releaseErr) {
+          error.message += `；锁回滚失败：${releaseErr?.message || String(releaseErr)}`;
+        }
         throw error;
       }
     });
@@ -125,8 +137,8 @@ export class WorkspaceLockManager {
     }
 
     // 2. 扫描并清理跨进程锁文件中的僵尸锁，检查是否与其他活进程冲突
-    for (const meta of this.#scan()) {
-      if (meta.taskId === taskId && meta.pid === process.pid && this.held.has(taskId)) continue;
+    for (const meta of this.#scan({ pruneStale: true })) {
+      if (meta.taskId === taskId && meta.pid === process.pid && this.#hasHeldTask(taskId)) continue;
       if (meta.taskId === taskId) throw Object.assign(new Error('WORKSPACE_BUSY: duplicate task'), { code: 'WORKSPACE_BUSY' });
       const otherKey = process.platform === 'win32'
         ? String(meta.compareKey || meta.cwd || '').toLowerCase()
@@ -163,20 +175,40 @@ export class WorkspaceLockManager {
 
   /**
    * 释放指定任务持有的工作区锁。
+   * 逐条容错清理并在 Windows 短暂占用时有限重试；仅在文件确认移除后删除内存记录。
    * @param {string} taskId
    */
   release(taskId) {
     let removed = false;
-    for (const [key, entry] of this.held) {
-      if (entry.taskId !== taskId) continue;
-      fs.rmSync(entry.lockFile, { force: true });
-      this.held.delete(key);
-      removed = true;
+    const errors = [];
+    const entries = [...this.held.entries()].filter(([, entry]) => entry.taskId === taskId);
+    for (const [key, entry] of entries) {
+      try {
+        fs.rmSync(entry.lockFile, { force: true, maxRetries: 3, retryDelay: 20 });
+        this.held.delete(key);
+        removed = true;
+      } catch (cause) {
+        if (cause?.code === 'ENOENT' || !fs.existsSync(entry.lockFile)) {
+          this.held.delete(key);
+          removed = true;
+        } else {
+          errors.push(Object.assign(
+            new Error(`释放锁文件失败 ${entry.lockFile}: ${cause?.message || String(cause)}`, { cause }),
+            { code: cause?.code || 'LOCK_RELEASE_FAILED' },
+          ));
+        }
+      }
+    }
+    if (errors.length > 0) {
+      throw Object.assign(
+        new Error(errors.map((e) => e.message).join('；'), { cause: errors[0] }),
+        { code: errors[0].code || 'LOCK_RELEASE_FAILED', errors },
+      );
     }
     return removed;
   }
 
-  #scan() {
+  #scan({ pruneStale = true } = {}) {
     const active = [];
     for (const name of fs.readdirSync(this.lockDir).filter(n => n.endsWith('.lock.json'))) {
       const file = path.join(this.lockDir, name);
@@ -188,7 +220,7 @@ export class WorkspaceLockManager {
           throw new Error('invalid lock metadata');
         }
         if (isProcessAlive(meta.pid)) active.push({ ...meta, mode: meta.mode || 'write' });
-        else fs.unlinkSync(file);
+        else if (pruneStale) fs.unlinkSync(file);
       } catch (cause) {
         if (cause.code === 'ENOENT' && !fs.lstatSync(file, { throwIfNoEntry: false })) continue;
         throw Object.assign(new Error('Unsafe lock ' + file + ': ' + cause.message, { cause }),
@@ -199,12 +231,24 @@ export class WorkspaceLockManager {
   }
 
   listActiveLocks() {
-    return this.#gate(() => this.#scan());
+    // 纯只读观察跳过 SQLite 写事务门禁，避免高频状态快照阻塞真正的 acquire()
+    return this.#scan({ pruneStale: false });
   }
 
   releaseAll() {
+    const errors = [];
     for (const taskId of new Set([...this.held.values()].map(entry => entry.taskId))) {
-      this.release(taskId);
+      try {
+        this.release(taskId);
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+    if (errors.length > 0) {
+      throw Object.assign(
+        new Error(errors.map((e) => e.message).join('；'), { cause: errors[0] }),
+        { code: errors[0].code || 'LOCK_RELEASE_FAILED', errors },
+      );
     }
   }
 }

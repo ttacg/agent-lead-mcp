@@ -107,6 +107,46 @@ export function resolveWorktreeGcEnabled(env = process.env) {
 }
 
 /**
+ * 严格解析非负整数环境变量，禁止吞掉合法的 0 值。
+ * @param {string | undefined} raw
+ * @param {number} defaultValue
+ * @param {string} name
+ * @returns {number}
+ */
+function parseNonNegativeInt(raw, defaultValue, name) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return defaultValue;
+  }
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) {
+    throw new Error(`环境变量 ${name} 必须是非负整数，当前值：${text}`);
+  }
+  const parsed = Number(text);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`环境变量 ${name} 必须是安全范围内的非负整数，当前值：${text}`);
+  }
+  return parsed;
+}
+
+/**
+ * 解析最大保留的活跃闲置会话数（默认 8，0 表示任务完成后回收全部闲置会话）。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {number}
+ */
+export function resolveMaxIdleSessions(env = process.env) {
+  return parseNonNegativeInt(env.AGENT_LEAD_MAX_IDLE_SESSIONS, 8, 'AGENT_LEAD_MAX_IDLE_SESSIONS');
+}
+
+/**
+ * 解析闲置会话回收 TTL（毫秒，默认 30 分钟；0 表示禁用按时间回收，仅保留数量上限）。
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {number}
+ */
+export function resolveSessionIdleTtlMs(env = process.env) {
+  return parseNonNegativeInt(env.AGENT_LEAD_SESSION_IDLE_TTL_MS, 1_800_000, 'AGENT_LEAD_SESSION_IDLE_TTL_MS');
+}
+
+/**
  * 解析 DSH 可选兼容模式的默认权限策略（默认收紧为 workspace-write）。
  * @param {NodeJS.ProcessEnv} [env]
  * @returns {'workspace-write' | 'danger-full-access'}

@@ -21,8 +21,10 @@ import { buildEffectivePrompt, normalizeContextFileList, resolveContextFiles } f
 import { WorktreeManager } from './worktree-manager.mjs';
 import {
   resolveDshPermissionMode,
+  resolveMaxIdleSessions,
   resolveOpenCodeDefaultEffort,
   resolveOpenCodeDefaultModel,
+  resolveSessionIdleTtlMs,
 } from './config.mjs';
 
 const DEFAULT_WAIT_SECONDS = 60;
@@ -113,6 +115,18 @@ export class DeepSeekOrchestrator {
     this.controlTimeoutMs = options.controlTimeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS;
     this.sessionOpenTimeoutMs = options.sessionOpenTimeoutMs ?? DEFAULT_SESSION_OPEN_TIMEOUT_MS;
     this.maxRetainedFinishedTasks = options.maxRetainedFinishedTasks ?? MAX_RETAINED_FINISHED_TASKS;
+    this.maxIdleSessions = options.maxIdleSessions ?? resolveMaxIdleSessions(process.env);
+    this.sessionIdleTtlMs = options.sessionIdleTtlMs ?? resolveSessionIdleTtlMs(process.env);
+    this.idleSweepIntervalMs = options.idleSweepIntervalMs ?? 60_000;
+    if (!Number.isInteger(this.maxIdleSessions) || this.maxIdleSessions < 0) {
+      throw new Error(`maxIdleSessions 必须是非负整数，当前值：${this.maxIdleSessions}`);
+    }
+    if (!Number.isInteger(this.sessionIdleTtlMs) || this.sessionIdleTtlMs < 0) {
+      throw new Error(`sessionIdleTtlMs 必须是非负整数，当前值：${this.sessionIdleTtlMs}`);
+    }
+    if (typeof this.idleSweepIntervalMs !== 'number' || !Number.isFinite(this.idleSweepIntervalMs) || this.idleSweepIntervalMs < 0) {
+      throw new Error(`idleSweepIntervalMs 必须是非负数字，当前值：${this.idleSweepIntervalMs}`);
+    }
     this.executor = options.executor || 'dsh';
     this.openCode = options.openCode === true;
     this.acpOptions = options.acpOptions || {};
@@ -126,15 +140,22 @@ export class DeepSeekOrchestrator {
     /** @type {Map<string, { sessionId: string, cwd: string, activeInProcess: boolean, configOptions: any[], model: string | null, reasoningEffort: string | null, activeTaskId: string | null, createdAt: string, lastUsedAt: string }>} */
     this.sessions = new Map();
 
-    /** @type {Set<string>} 正在恢复或启动任务的会话 ID（防并发重复派发） */
+    /** @type {Set<string>} 正在恢复、初始化配置、关闭或启动任务的会话 ID（防并发重复派发） */
     this.pendingSessions = new Set();
 
     /** @type {Map<string, any>} */
     this.tasks = new Map();
 
+    this.shuttingDown = false;
+    /** @type {Promise<void> | null} */
+    this.evictPromise = null;
     this.snapshotTimer = null;
     this.cancelPollTimer = setInterval(() => this.#pollExternalCancels(), EXTERNAL_CANCEL_POLL_MS);
     this.cancelPollTimer.unref();
+    this.idleSweepTimer = this.idleSweepIntervalMs > 0
+      ? setInterval(() => { this.#triggerIdleEviction(); }, this.idleSweepIntervalMs)
+      : null;
+    this.idleSweepTimer?.unref();
 
     this.#writeSnapshotNow();
   }
@@ -200,6 +221,7 @@ export class DeepSeekOrchestrator {
     reasoningEffort = null,
     sandbox = null,
     _sessionLocked = false,
+    _lockedSessionIds = null,
     _deferSandboxWiden = false,
   }) {
     if (sandbox !== null && sandbox !== undefined) {
@@ -230,15 +252,24 @@ export class DeepSeekOrchestrator {
       }
     }
 
-    let acquiredPendingLock = false;
-    if (!_sessionLocked && targetSessionId) {
-      if (this.pendingSessions.has(targetSessionId)) {
-        throw Object.assign(new Error(`会话 ${targetSessionId} 正在恢复或启动中，请稍后重试。`), { code: 'SESSION_BUSY' });
+    // 本次调用自行申请的 pending 锁集合；若由 runTask 传入 _lockedSessionIds，则所有权移交给 runTask 的 finally 统一释放
+    const localPendingLocks = new Set();
+    const acquirePending = (sid) => {
+      if (!sid) return;
+      if ((_sessionLocked && sid === sessionId) || _lockedSessionIds?.has(sid)) return;
+      if (this.pendingSessions.has(sid)) {
+        throw Object.assign(new Error(`会话 ${sid} 正在初始化、恢复或关闭中，请稍后重试。`), { code: 'SESSION_BUSY' });
       }
-      this.pendingSessions.add(targetSessionId);
-      acquiredPendingLock = true;
+      this.pendingSessions.add(sid);
+      if (_lockedSessionIds) _lockedSessionIds.add(sid);
+      else localPendingLocks.add(sid);
+    };
+
+    if (targetSessionId) {
+      acquirePending(targetSessionId);
     }
 
+    let createdNewSession = false;
     try {
       const savedMeta = targetSessionId ? this.#readSavedCodexThread(targetSessionId) : null;
       let record;
@@ -300,6 +331,12 @@ export class DeepSeekOrchestrator {
           ...(this.executor === 'codex' ? { sandbox: effectiveSandbox } : {}),
         }, { timeoutMs: this.sessionOpenTimeoutMs });
         const sel = extractSelection(res?.configOptions);
+        // 在登记到 this.sessions 前立即占据 pendingSessions，防止初始化配置窗口被并发 reuse_latest / closeSession 争抢
+        if (!this.pendingSessions.has(res.sessionId)) {
+          this.pendingSessions.add(res.sessionId);
+          if (_lockedSessionIds) _lockedSessionIds.add(res.sessionId);
+          else localPendingLocks.add(res.sessionId);
+        }
         record = {
           sessionId: res.sessionId,
           dedicated,
@@ -318,6 +355,7 @@ export class DeepSeekOrchestrator {
         };
         this.sessions.set(record.sessionId, record);
         action = 'created';
+        createdNewSession = true;
       }
 
       try {
@@ -407,8 +445,11 @@ export class DeepSeekOrchestrator {
         throw error;
       }
     } finally {
-      if (acquiredPendingLock) {
-        this.pendingSessions.delete(targetSessionId);
+      for (const sid of localPendingLocks) {
+        this.pendingSessions.delete(sid);
+      }
+      if (createdNewSession && !_lockedSessionIds && !this.shuttingDown) {
+        this.#triggerIdleEviction();
       }
     }
   }
@@ -648,7 +689,7 @@ export class DeepSeekOrchestrator {
           reuseLatest: Boolean(reuseLatest && !sessionId && !worktreeInfo),
           model,
           reasoningEffort,
-          _sessionLocked: Boolean(sessionId && lockedSessionIds.has(sessionId)),
+          _lockedSessionIds: lockedSessionIds,
           _deferSandboxWiden: codex,
           ...(openSandbox ? { sandbox: openSandbox } : {}),
         });
@@ -660,7 +701,7 @@ export class DeepSeekOrchestrator {
           sessionId: session.sessionId,
           model,
           reasoningEffort,
-          _sessionLocked: Boolean(lockedSessionIds.has(session.sessionId)),
+          _lockedSessionIds: lockedSessionIds,
         });
       }
 
@@ -918,7 +959,10 @@ export class DeepSeekOrchestrator {
         const observed = this.store.readSnapshot()?.tasks.find((entry) => entry.taskId === taskId && this.#belongsToExecutor(entry));
         if (observed?.status !== 'running') {
           const terminal = this.store.readTerminalEvent(taskId);
-          if (terminal && this.#belongsToExecutor(terminal)) return this.store.readResult(taskId) || terminal;
+          if (terminal && this.#belongsToExecutor(terminal)) {
+            const latestResult = this.store.readResult(taskId);
+            return (latestResult && this.#belongsToExecutor(latestResult)) ? latestResult : terminal;
+          }
         }
         if (!observed) throw new Error(`未找到任务：${taskId}`);
         if (observed.status !== 'running' || Date.now() >= until) return observed;
@@ -1034,38 +1078,198 @@ export class DeepSeekOrchestrator {
   }
 
   /**
-   * 优雅关闭指定 DeepSeek 会话并 flush 持久化日志。
+   * 优雅关闭指定 DeepSeek / Codex 会话并 flush 持久化日志。
+   * @param {string} sessionId
+   * @param {{ force?: boolean }} [options]
    */
-  async closeSession(sessionId) {
+  async closeSession(sessionId, { force = false } = {}) {
     const session = this.sessions.get(sessionId);
     if (!session) {
       return { sessionId, closed: false, note: '会话未在当前进程中处于活跃状态。' };
     }
-
-    if (session.activeTaskId) {
-      await this.cancelTask(session.activeTaskId, 'session_close');
-      if (session.activeTaskId) return { sessionId, closed: false, status: 'running' };
+    if (!force && this.pendingSessions.has(sessionId)) {
+      throw Object.assign(
+        new Error(`会话 ${sessionId} 正在初始化、启动任务或关闭中，请稍后重试。`),
+        { code: 'SESSION_BUSY' },
+      );
     }
 
-    const owner = session.dedicated || this.client;
-    if (session.activeInProcess && owner?.isAlive()) {
-      try {
-        await owner.request('session/close', { sessionId }, { timeoutMs: this.controlTimeoutMs });
-      } catch {
-        // 进程可能已退出，忽略关闭错误
+    const addedPending = !this.pendingSessions.has(sessionId);
+    if (addedPending) this.pendingSessions.add(sessionId);
+    try {
+      if (session.activeTaskId) {
+        await this.cancelTask(session.activeTaskId, 'session_close');
+        if (session.activeTaskId) return { sessionId, closed: false, status: 'running' };
+      }
+
+      const owner = session.dedicated || this.client;
+      if (session.activeInProcess && owner?.isAlive()) {
+        try {
+          await owner.request('session/close', { sessionId }, { timeoutMs: this.controlTimeoutMs });
+        } catch {
+          // 进程可能已退出，忽略关闭错误
+        }
+      }
+
+      const dedicatedClient = session.dedicated;
+      session.dedicated = null;
+      session.activeInProcess = false;
+      session.activeTaskId = null;
+      // 仅当 Map 中仍指向同一条会话记录时才移除，防止误删并发重建的新会话
+      if (this.sessions.get(sessionId) === session) {
+        this.sessions.delete(sessionId);
+      }
+      if (dedicatedClient) {
+        await dedicatedClient.stop(4000).catch(() => {});
+      }
+      this.#writeSnapshotNow();
+      return { sessionId, closed: true };
+    } finally {
+      if (addedPending) this.pendingSessions.delete(sessionId);
+    }
+  }
+
+  /**
+   * 仅在无冷启动、无异常的前提下判定指定 taskId 是否归属当前执行器。
+   * 供批量等待自动定位执行器复用，避免复制归属判断规则。
+   * @param {string} taskId
+   * @param {object | null} [snapshot] 可选预读快照，避免批量查询重复读盘
+   * @returns {boolean}
+   */
+  hasTask(taskId, snapshot = null) {
+    if (typeof taskId !== 'string' || !taskId.trim()) return false;
+    if (this.tasks.has(taskId)) return true;
+    try {
+      const result = this.store.readResult(taskId);
+      if (result && this.#belongsToExecutor(result)) return true;
+    } catch {
+      // 单项读取异常按未命中处理，交给调用方单项错误路径报告
+    }
+    try {
+      const snap = snapshot ?? this.store.readSnapshot();
+      if (snap?.tasks?.some((t) => t.taskId === taskId && this.#belongsToExecutor(t))) return true;
+    } catch {
+      // 忽略快照读取异常
+    }
+    try {
+      const terminal = this.store.readTerminalEvent(taskId);
+      if (terminal && this.#belongsToExecutor(terminal)) return true;
+    } catch {
+      // 非法 taskId 格式或读取异常按未命中处理
+    }
+    return false;
+  }
+
+  /** 触发单飞闲置会话回收，不阻塞调用方 */
+  #triggerIdleEviction() {
+    if (this.shuttingDown || this.evictPromise) return this.evictPromise;
+    this.evictPromise = this.#evictIdleSessions()
+      .catch((err) => {
+        console.error(`[idleEvict:${this.executor}] ${err?.message || String(err)}`);
+      })
+      .finally(() => {
+        this.evictPromise = null;
+      });
+    return this.evictPromise;
+  }
+
+  /**
+   * 单飞执行闲置会话回收：
+   * - 不复用 closeSession（避免误取消刚启动的任务，或吞掉关闭失败却删除本地记录）。
+   * - 每次迭代重新计算候选，避免基于过期列表过量回收。
+   */
+  async #evictIdleSessions() {
+    let changed = false;
+
+    // 1. 先裁剪超额的已失效非活跃会话记录（如已退出的 dedicated / 已失活记录）
+    const maxRetainedInactive = Math.max(this.maxIdleSessions, 8);
+    const inactive = [...this.sessions.values()]
+      .filter((s) => !s.activeInProcess && !s.activeTaskId && !this.pendingSessions.has(s.sessionId))
+      .sort((a, b) => String(b.lastUsedAt || '').localeCompare(String(a.lastUsedAt || '')));
+    for (const stale of inactive.slice(maxRetainedInactive)) {
+      if (this.sessions.get(stale.sessionId) === stale) {
+        this.sessions.delete(stale.sessionId);
+        changed = true;
       }
     }
 
-    const dedicatedClient = session.dedicated;
-    session.dedicated = null;
-    session.activeInProcess = false;
-    session.activeTaskId = null;
-    this.sessions.delete(sessionId);
-    if (dedicatedClient) {
-      await dedicatedClient.stop(4000).catch(() => {});
+    // 2. 逐个回收超 TTL 或超出 maxIdleSessions 的活跃闲置会话
+    while (!this.shuttingDown) {
+      const now = Date.now();
+      const idleActive = [...this.sessions.values()]
+        .filter((s) =>
+          s.activeInProcess === true
+          && !s.activeTaskId
+          && !s.dedicated
+          && !this.pendingSessions.has(s.sessionId)
+          && (!s.evictCooldownUntil || now >= s.evictCooldownUntil))
+        .sort((a, b) => String(a.lastUsedAt || '').localeCompare(String(b.lastUsedAt || '')));
+
+      let candidate = null;
+      if (this.sessionIdleTtlMs > 0) {
+        candidate = idleActive.find((s) => {
+          const lastMs = Date.parse(s.lastUsedAt || '');
+          return Number.isFinite(lastMs) && (now - lastMs) >= this.sessionIdleTtlMs;
+        }) || null;
+      }
+      if (!candidate && idleActive.length > this.maxIdleSessions) {
+        candidate = idleActive[0];
+      }
+      if (!candidate) break;
+
+      const sid = candidate.sessionId;
+      if (
+        this.shuttingDown
+        || this.sessions.get(sid) !== candidate
+        || !candidate.activeInProcess
+        || candidate.activeTaskId
+        || candidate.dedicated
+        || this.pendingSessions.has(sid)
+      ) {
+        continue;
+      }
+
+      this.pendingSessions.add(sid);
+      try {
+        if (!this.client?.isAlive()) {
+          if (this.sessions.get(sid) === candidate) {
+            candidate.activeInProcess = false;
+            this.sessions.delete(sid);
+            changed = true;
+          }
+          continue;
+        }
+        try {
+          await this.client.request('session/close', { sessionId: sid }, { timeoutMs: this.controlTimeoutMs });
+          if (this.sessions.get(sid) === candidate) {
+            candidate.activeInProcess = false;
+            this.sessions.delete(sid);
+            changed = true;
+          }
+        } catch (err) {
+          if (err?.code === 'ACP_REQUEST_TIMEOUT') {
+            // 超时代表远端状态未知：标记为非活跃，避免被 reuseLatest 直接复用
+            candidate.activeInProcess = false;
+            changed = true;
+            console.error(`[idleEvict:${this.executor}] 关闭会话超时 ${sid}: ${err.message}`);
+          } else {
+            // 明确失败：保留记录并设置冷却退避，避免忙循环重试
+            candidate.evictCooldownUntil = Date.now() + 60_000;
+            console.error(`[idleEvict:${this.executor}] 关闭会话失败 ${sid}: ${err?.message || String(err)}`);
+          }
+        }
+      } finally {
+        this.pendingSessions.delete(sid);
+      }
     }
-    this.#writeSnapshotNow();
-    return { sessionId, closed: true };
+
+    if (changed) {
+      try {
+        this.#writeSnapshotNow();
+      } catch (err) {
+        console.error(`[idleEvict:${this.executor}] snapshot: ${err?.message || String(err)}`);
+      }
+    }
   }
 
   /**
@@ -1099,12 +1303,23 @@ export class DeepSeekOrchestrator {
       ...sortedTasks.filter((t) => t.status === 'running'),
       ...sortedTasks.filter((t) => t.status !== 'running').slice(0, 20),
     ];
+    const warnings = recentTasks
+      .filter((t) => t.status === 'running' && t.cancellation?.waitTimedOut)
+      .map((t) => ({
+        code: 'CANCEL_WAIT_TIMED_OUT',
+        taskId: t.taskId,
+        sessionId: t.sessionId,
+        reason: t.cancellation?.reason || null,
+        state: t.cancellation?.state || null,
+        message: `任务 ${t.taskId} 取消等待已超时，目前仍处于 running 状态且可能仍持有工作区锁。`,
+      }));
     return {
       executor: this.executor,
       alive: Boolean(this.client?.isAlive() || [...this.sessions.values()].some(s => s.dedicated?.isAlive())),
       initialized: Boolean(this.client?.initialized || [...this.sessions.values()].some(s => s.dedicated?.initialized)),
       activeSessions,
       recentTasks,
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   }
 
@@ -1121,10 +1336,18 @@ export class DeepSeekOrchestrator {
    * 进程退出时的统一停稳清理。
    */
   async shutdown() {
+    this.shuttingDown = true;
     clearInterval(this.cancelPollTimer);
+    if (this.idleSweepTimer) {
+      clearInterval(this.idleSweepTimer);
+      this.idleSweepTimer = null;
+    }
     if (this.snapshotTimer) {
       clearTimeout(this.snapshotTimer);
       this.snapshotTimer = null;
+    }
+    if (this.evictPromise) {
+      await this.evictPromise.catch(() => {});
     }
 
     for (const task of this.tasks.values()) {
@@ -1135,7 +1358,7 @@ export class DeepSeekOrchestrator {
 
     const dedicatedClients = [...this.sessions.values()].map((s) => s.dedicated).filter(Boolean);
     for (const sessionId of [...this.sessions.keys()]) {
-      await this.closeSession(sessionId).catch(() => {});
+      await this.closeSession(sessionId, { force: true }).catch(() => {});
     }
 
     if (this.client) {
@@ -1146,8 +1369,16 @@ export class DeepSeekOrchestrator {
         await dedicatedClient.stop(4000).catch(() => {});
       }
     }
-    this.locks.releaseAll();
-    this.desktopLocks.releaseAll();
+    try {
+      this.locks.releaseAll();
+    } catch (err) {
+      console.error(`[shutdown:${this.executor}] workspace locks: ${err?.message || String(err)}`);
+    }
+    try {
+      this.desktopLocks.releaseAll();
+    } catch (err) {
+      console.error(`[shutdown:${this.executor}] desktop locks: ${err?.message || String(err)}`);
+    }
     this.#writeSnapshotNow();
   }
 
@@ -1418,6 +1649,9 @@ export class DeepSeekOrchestrator {
         this.#pruneFinishedTasks();
       } catch (err) {
         console.error(`[finishTask:${task.taskId}] prune_finished_tasks: ${err?.message || String(err)}`);
+      }
+      if (!this.shuttingDown) {
+        this.#triggerIdleEviction();
       }
     }
   }
