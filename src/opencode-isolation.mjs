@@ -149,7 +149,7 @@ export function prepareOpenCodeIsolationEnv({ stateDir, executable, env = proces
         }
       }
     }
-  });
+  }, { timeoutMs: 75_000 });
 
   return {
     enabled: true,

@@ -106,11 +106,7 @@ export class DshAcpClient {
 
     const stderrRl = readline.createInterface({ input: child.stderr, crlfDelay: Infinity });
     stderrRl.on('line', (line) => {
-      if (!line) return;
-      this.stderrRing.push(line);
-      if (this.stderrRing.length > 200) {
-        this.stderrRing.shift();
-      }
+      this.#pushStderr(line);
     });
 
     child.on('error', (error) => {
@@ -287,6 +283,16 @@ export class DshAcpClient {
     }
   }
 
+  /** 统一写入有界诊断环形缓冲：限制单行长度与总行数。 */
+  #pushStderr(line) {
+    if (!line) return;
+    const text = String(line).length > 2000 ? `${String(line).slice(0, 2000)}...[truncated]` : String(line);
+    this.stderrRing.push(text);
+    if (this.stderrRing.length > 200) {
+      this.stderrRing.splice(0, this.stderrRing.length - 200);
+    }
+  }
+
   /** @param {string} line */
   #handleStdoutLine(line) {
     const trimmed = line.trim();
@@ -296,8 +302,11 @@ export class DshAcpClient {
       msg = JSON.parse(trimmed);
     } catch {
       // 容错：若外围插件意外输出非 JSON 文本，记入诊断缓冲而不崩溃
-      this.stderrRing.push(`[non-json stdout] ${trimmed.slice(0, 300)}`);
-      if (this.stderrRing.length > 200) this.stderrRing.shift();
+      this.#pushStderr(`[non-json stdout] ${trimmed.slice(0, 300)}`);
+      return;
+    }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      this.#pushStderr(`[non-object stdout] ${trimmed.slice(0, 300)}`);
       return;
     }
 
@@ -333,7 +342,7 @@ export class DshAcpClient {
         if (msg.method === 'session/update') this.onSessionUpdate(msg.params);
         else this.onNotification(msg.method, msg.params);
       } catch (error) {
-        this.stderrRing.push(`[${msg.method}] ${error.message}`);
+        this.#pushStderr(`[${msg.method}] ${error.message}`);
       }
     }
   }

@@ -547,7 +547,7 @@ export class DeepSeekOrchestrator {
     ].map((t) => formatTaskBrief(t, this.executor));
 
     return {
-      acpAlive: Boolean(this.client?.isAlive()),
+      acpAlive: Boolean(this.client?.isAlive() || [...this.sessions.values()].some((s) => s.dedicated?.isAlive())),
       activeSessions,
       persistedSessions,
       activeLocks: this.locks.listActiveLocks(),
@@ -1925,7 +1925,7 @@ export class DeepSeekOrchestrator {
     this.store.writeSnapshot({
       executor: this.executor,
       warnings: [...this.warnings.values()],
-      acpAlive: Boolean(this.client?.isAlive()),
+      acpAlive: Boolean(this.client?.isAlive() || [...this.sessions.values()].some((s) => s.dedicated?.isAlive())),
       acpInitialized: Boolean(this.client?.initialized),
       sessions,
       activeLocks: list(this.locks),

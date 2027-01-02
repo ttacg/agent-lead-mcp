@@ -48,21 +48,34 @@ if ($Proxy) {
 }
 
 if ($Check) {
+  $checkExit = 0
   Write-Host '=== 1. Antigravity CLI 版本 ===' -ForegroundColor Cyan
   & $agy --version
+  if ($LASTEXITCODE -ne 0) { $checkExit = 1 }
   Write-Host "`n=== 2. 插件与 MCP 服务状态 ===" -ForegroundColor Cyan
   & $agy plugin list
+  if ($LASTEXITCODE -ne 0) { $checkExit = 1 }
   & $agy mcp list
+  if ($LASTEXITCODE -ne 0) { $checkExit = 1 }
   Write-Host "`n=== 3. 环境体检（doctor） ===" -ForegroundColor Cyan
   node (Join-Path $root 'scripts\doctor.mjs')
+  if ($LASTEXITCODE -ne 0) { $checkExit = 1 }
   Write-Host "`n=== 4. 编排器状态 ===" -ForegroundColor Cyan
   node (Join-Path $root 'src\ctl.mjs') --codex status
-  if ($env:AGENT_LEAD_ACP -eq 'opencode' -or $env:GEMINI_LEAD_ACP -eq 'opencode') {
+  if ($LASTEXITCODE -ne 0) { $checkExit = 1 }
+  # 与 src/config.mjs 的 resolveAcpMode 保持一致：显式 ACP 模式优先于 *_ENABLE_DSH
+  $acpMode = if ($env:AGENT_LEAD_ACP) { $env:AGENT_LEAD_ACP.Trim().ToLower() }
+    elseif ($env:GEMINI_LEAD_ACP) { $env:GEMINI_LEAD_ACP.Trim().ToLower() }
+    elseif ($env:AGENT_LEAD_ENABLE_DSH -eq '1' -or $env:GEMINI_LEAD_ENABLE_DSH -eq '1') { 'dsh' }
+    else { 'none' }
+  if ($acpMode -eq 'opencode') {
     node (Join-Path $root 'src\ctl.mjs') --opencode status
-  } elseif ($env:AGENT_LEAD_ENABLE_DSH -eq '1' -or $env:GEMINI_LEAD_ENABLE_DSH -eq '1') {
+    if ($LASTEXITCODE -ne 0) { $checkExit = 1 }
+  } elseif ($acpMode -eq 'dsh') {
     node (Join-Path $root 'src\ctl.mjs') --dsh status
+    if ($LASTEXITCODE -ne 0) { $checkExit = 1 }
   }
-  exit 0
+  exit $checkExit
 }
 
 $resolvedProject = (Resolve-Path -LiteralPath $Project).ProviderPath

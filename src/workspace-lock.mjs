@@ -64,11 +64,12 @@ export function isProcessAlive(pid) {
 }
 
 // 首次切换 WAL 时 SQLite 可能立即返回 SQLITE_BUSY，仍遵守同一等待预算。
-export function withSqliteGate(file, fn) {
-  const db = new DatabaseSync(file, { timeout: 10000 });
+export function withSqliteGate(file, fn, { timeoutMs = 10000 } = {}) {
+  const budget = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.trunc(timeoutMs) : 10000;
+  const db = new DatabaseSync(file, { timeout: budget });
   try {
-    db.exec('PRAGMA busy_timeout = 10000');
-    const deadline = Date.now() + 10000;
+    db.exec(`PRAGMA busy_timeout = ${budget}`);
+    const deadline = Date.now() + budget;
     for (;;) {
       try {
         db.exec('PRAGMA journal_mode = WAL');

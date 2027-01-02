@@ -186,10 +186,13 @@ export class WorktreeManager {
   *#repoBase(cwd) {
     const { canonical: baseCwd } = canonicalizeDirectory(cwd);
 
-    let repoRoot;
+    let repoRoot, gitCommonDir;
     try {
       repoRoot = fs.realpathSync.native(
         path.resolve((yield* gitCommand(['-C', baseCwd, 'rev-parse', '--show-toplevel']))),
+      );
+      gitCommonDir = fs.realpathSync.native(
+        path.resolve((yield* gitCommand(['-C', baseCwd, 'rev-parse', '--path-format=absolute', '--git-common-dir']))),
       );
     } catch (error) {
       const err = new Error(
@@ -200,14 +203,14 @@ export class WorktreeManager {
     }
 
     const relSubdir = path.relative(repoRoot, baseCwd);
-    return { repoRoot, baseCwd, relSubdir };
+    return { repoRoot, gitCommonDir, baseCwd, relSubdir };
   }
 
   /** 检查整个仓库，状态命令失败时禁止派发。 */
   *#inspectRepoStatus(cwd) {
     const base = yield* this.#repoBase(cwd);
     const owner = randomUUID();
-    yield { lease: { taskId: owner, cwd: base.repoRoot } };
+    yield { lease: { taskId: owner, cwd: base.gitCommonDir } };
     try {
       return yield* this.#baseline(base, null);
     } finally { this.repoLocks.release(owner); }
@@ -266,7 +269,7 @@ export class WorktreeManager {
       || fs.lstatSync(path.join(this.worktreesDir,taskId), { throwIfNoEntry: false })) throw new Error('Unsafe worktree destination');
     const location = yield* this.#repoBase(cwd);
     const owner = randomUUID();
-    yield { lease: { taskId: owner, cwd: location.repoRoot } };
+    yield { lease: { taskId: owner, cwd: location.gitCommonDir } };
     try {
       const base = yield* this.#baseline(location, baseCommit);
       if (base.dirty && !allowDirtyBase) throw Object.assign(new Error('主仓库存在未提交改动：' +
@@ -295,8 +298,41 @@ export class WorktreeManager {
     try {
       (yield* gitCommand(['-C', repoRoot, 'worktree', 'add', '-b', branch, worktreeRoot, base.baseCommit]));
     } catch (error) {
+      // 安全检查 git worktree add 是否已产生部分创建残留，仅清理确认为本轮干净创建的资源。
+      const residuals = [];
+      try {
+        if (fs.lstatSync(worktreeRoot, { throwIfNoEntry: false })) {
+          const m = { ...base, taskId, executor: safeExecutor, branch, worktreeRoot,
+            effectiveCwd: path.join(worktreeRoot, relSubdir) };
+          const isDeregistered = yield* this.#isDeregisteredEmptyDir(repoRoot, worktreeRoot);
+          if (isDeregistered) {
+            try { fs.rmdirSync(worktreeRoot); } catch { residuals.push(`目录=${worktreeRoot}`); }
+          } else {
+            let cleaned = false;
+            try {
+              const check = yield* this.#inspect(m);
+              if (!(yield* this.#verify(m, worktreeRoot, { checkEffectiveCwd: false }))
+                && check.state === 'clean' && check.headCommit === base.baseCommit) {
+                yield* gitCommand(['-C', repoRoot, 'worktree', 'remove', worktreeRoot]);
+                cleaned = true;
+              }
+            } catch { /* 无法确认安全时保留并写入诊断 */ }
+            if (!cleaned) residuals.push(`目录=${worktreeRoot}`);
+          }
+        }
+      } catch { residuals.push(`目录=${worktreeRoot}`); }
+      try {
+        const refCommit = yield* gitCommand(['-C', repoRoot, 'rev-parse', '--verify', `refs/heads/${branch}`]);
+        if (refCommit === base.baseCommit) {
+          try { yield* gitCommand(['-C', repoRoot, 'branch', '-d', branch]); }
+          catch { residuals.push(`分支=${branch}`); }
+        } else if (refCommit) {
+          residuals.push(`分支=${branch}`);
+        }
+      } catch { /* 分支不存在，无残留 */ }
+      const note = residuals.length ? `；检测到未自动清理的部分创建残留：${residuals.join('，')}` : '';
       throw new Error(
-        `创建 Git worktree 失败（repo=${repoRoot}, branch=${branch}）：${error?.message || error}`,
+        `创建 Git worktree 失败（repo=${repoRoot}, branch=${branch}）：${error?.message || error}${note}`,
       );
     }
 
@@ -450,12 +486,24 @@ export class WorktreeManager {
     for (const track of ['..', '../codex']) {
       const dir = path.resolve(this.worktreesDir, track);
       const instances = path.join(dir, 'instances');
-      const files = fs.existsSync(instances) ? fs.readdirSync(instances).filter(n => /^[\w-]+\.json$/.test(n))
-        .map(n => path.join(instances,n)) : [];
-      files.push(path.join(dir, 'orchestrator-state.json'));
+      let instanceFiles = [];
+      try {
+        instanceFiles = fs.readdirSync(instances).filter(n => /^[\w-]+\.json$/.test(n))
+          .map(n => path.join(instances, n));
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err;
+      }
+      const files = [...instanceFiles, path.join(dir, 'orchestrator-state.json')];
       for (const file of files) {
-        if (!fs.existsSync(file)) continue;
-        const snap = JSON.parse(fs.readFileSync(file, 'utf8'));
+        let raw;
+        try {
+          raw = fs.readFileSync(file, 'utf8');
+        } catch (err) {
+          // 仅容忍并发回收导致的 ENOENT；损坏或无权读取必须继续保守拒绝清理。
+          if (err?.code === 'ENOENT') continue;
+          throw err;
+        }
+        const snap = JSON.parse(raw);
         if (isProcessAlive(snap.pid) && snap.tasks?.some(t => t.status === 'running' &&
           (t.worktree?.worktreeRoot === root || (t.cwd && directoriesOverlap(pathKey(root), pathKey(t.cwd)))))) return true;
       }
@@ -584,8 +632,14 @@ export class WorktreeManager {
       throw Object.assign(new Error('PATH_MISMATCH'), { code: 'WORKTREE_PATH_OUT_OF_BOUNDS' });
     }
     const owner = 'cleanup-' + randomUUID();
+    let repoLockCwd = meta.repoRoot;
+    try {
+      repoLockCwd = fs.realpathSync.native(
+        path.resolve((yield* gitCommand(['-C', meta.repoRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir']))),
+      );
+    } catch { /* 仓库不可解析时回退到 meta.repoRoot */ }
     // 缺失目录无法规范化，锁住父目录以阻止并发重建或使用。
-    yield { lease: { taskId: owner, cwd: meta.repoRoot } };
+    yield { lease: { taskId: owner, cwd: repoLockCwd } };
     try {
       return yield* this.#remove({ owner, root, stat, taskId, deleteBranch, force, expiredOnly, dryRun, rollback });
     } finally { this.repoLocks.release(owner); }

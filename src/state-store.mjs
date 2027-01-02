@@ -195,7 +195,16 @@ export class StateStore {
         tasks.set(task.taskId, { ...task, status: recovered });
       }
     }
-    const sessions = new Map(alive.flatMap((entry) => (entry.sessions || []).map((session) => [session.sessionId, session])));
+    // records 已按 updatedAt 降序排列，与 tasks 一致采用首次命中保留最新会话并按 executor 隔离。
+    const sessions = new Map();
+    for (const entry of alive) {
+      const exec = entry.executor || 'dsh';
+      for (const session of entry.sessions || []) {
+        const key = `${exec}/${session.sessionId}`;
+        if (sessions.has(key)) continue;
+        sessions.set(key, session.executor ? session : { ...session, executor: exec });
+      }
+    }
     return { ...all[0], acpAlive: alive.some((entry) => entry.acpAlive), sessions: [...sessions.values()],
       tasks: [...tasks.values()].sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt))) };
   }

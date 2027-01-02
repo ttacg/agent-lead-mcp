@@ -267,6 +267,72 @@ async function waitMultipleTasks({ tasks, full, mode = 'any', waitSeconds = 60 }
   };
 }
 
+function validateValue(spec, value, field, toolName) {
+  if (spec.enum && !spec.enum.includes(value)) {
+    throw new Error(`${field} 仅支持 ${spec.enum.join(' / ')}`);
+  }
+  if (spec.type === 'string' && typeof value !== 'string') {
+    throw new Error(`${field} 必须为字符串`);
+  }
+  if (spec.type === 'boolean' && typeof value !== 'boolean') {
+    throw new Error(`${field} 必须为布尔值`);
+  }
+  if (spec.type === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) {
+    throw new Error(`${field} 必须为有限数字`);
+  }
+  if (spec.type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value))) {
+    throw new Error(`${field} 必须为整数`);
+  }
+  if ((spec.type === 'number' || spec.type === 'integer')) {
+    if (spec.minimum !== undefined && value < spec.minimum) throw new Error(`${field} 不能小于 ${spec.minimum}`);
+    if (spec.maximum !== undefined && value > spec.maximum) throw new Error(`${field} 不能大于 ${spec.maximum}`);
+  }
+  if (spec.type === 'array') {
+    if (!Array.isArray(value)) {
+      throw new Error(field === 'tasks' ? 'tasks 必须是非空数组。' : `${field} 必须为数组`);
+    }
+    if (spec.minItems !== undefined && value.length < spec.minItems) {
+      throw new Error(field === 'tasks' ? 'tasks 必须是非空数组。' : `${field} 至少需要 ${spec.minItems} 项`);
+    }
+    if (spec.maxItems !== undefined && value.length > spec.maxItems) {
+      throw new Error(`${field} 最多允许 ${spec.maxItems} 项`);
+    }
+    if (spec.items) {
+      value.forEach((elem, index) => validateValue(spec.items, elem, `${field}[${index}]`, toolName));
+    }
+  }
+  if (spec.type === 'object') {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error(`${field} 必须为对象`);
+    }
+    validateSchema(spec, value, toolName, field);
+  }
+}
+
+function validateSchema(schema, args, toolName, prefixPath = '') {
+  for (const key of Object.keys(args)) {
+    if (!Object.hasOwn(schema.properties, key)) {
+      const hint = toolName === 'orch_tasks_wait' && !prefixPath ? '，请用 tasks:[{task_id,cursor}]，首次可省 cursor。' : '';
+      throw new Error('不支持参数 ' + (prefixPath ? `${prefixPath}.${key}` : key) + hint);
+    }
+  }
+  for (const req of schema.required || []) {
+    if (args[req] === undefined) {
+      const field = prefixPath ? `${prefixPath}.${req}` : req;
+      throw new Error(req === 'tasks' ? 'tasks 必须是非空数组。' : `缺少必填参数 ${field}`);
+    }
+  }
+  for (const [key, value] of Object.entries(args)) {
+    if (value === undefined) continue;
+    const spec = schema.properties[key];
+    const field = prefixPath ? `${prefixPath}.${key}` : key;
+    if (key === 'approval_policy' && spec && !spec.enum.includes(value)) throw new Error('不支持的审批策略');
+    // 保留现有对 cwd: null / session_id: null 的宽松忽略契约
+    if (value === null && ['cwd', 'session_id', 'model', 'reasoning_effort', 'reason'].includes(key)) continue;
+    validateValue(spec, value, field, toolName);
+  }
+}
+
 /** 分发 MCP tools/call */
 async function executeTool(name, args = {}) {
   const schema = TOOLS.find(t => t.name === name)?.inputSchema;
@@ -274,16 +340,7 @@ async function executeTool(name, args = {}) {
   if (args.cwd !== undefined && args.cwd !== null && (typeof args.cwd !== 'string' || !path.isAbsolute(args.cwd))) {
     throw new Error('cwd 必须是绝对目录。');
   }
-
-  for (const key of Object.keys(args)) {
-    const spec = schema.properties[key];
-    if (key === 'approval_policy' && spec && !spec.enum.includes(args[key])) throw new Error('不支持的审批策略');
-    if (spec?.type === 'boolean' && typeof args[key] !== 'boolean') throw new Error(key + ' 必须为布尔值');
-    if (!Object.hasOwn(schema.properties, key)) {
-      const hint = name === 'orch_tasks_wait' ? '，请用 tasks:[{task_id,cursor}]，首次可省 cursor。' : '';
-      throw new Error('不支持参数 ' + key + hint);
-    }
-  }
+  validateSchema(schema, args, name);
   if (name === 'orch_tasks_wait') {
     return waitMultipleTasks({
       tasks: args.tasks, full: args.full === true,
@@ -312,7 +369,7 @@ async function executeTool(name, args = {}) {
     if (!Number.isFinite(wait_seconds) || wait_seconds < 0 || wait_seconds > 120) throw new Error('wait_seconds 须在 0~120 之间');
     if (label !== undefined && typeof label !== 'string') throw new Error('label 必须为字符串');
     const manager = scope === 'desktop' ? codex.desktopLocks : codex.locks;
-    if (scope === 'workspace' && !cwd) throw new Error('工作区租约需要绝对 cwd');
+    if (scope === 'workspace' && action !== 'release' && !cwd) throw new Error('工作区租约需要绝对 cwd');
     const target = scope === 'desktop' ? manager.lockDir : cwd;
     if (action === 'list') {
       const key = canonicalizeDirectory(target).compareKey;
@@ -322,7 +379,21 @@ async function executeTool(name, args = {}) {
     if (action === 'release') {
       if (!lease_id) throw new Error('释放租约需要 lease_id');
       const held = leases.get(lease_id);
-      if (held?.manager !== manager || path.resolve(held.target) !== path.resolve(target)) throw new Error('当前窗口未持有该租约');
+      if (!held || held.manager !== manager) throw new Error('当前窗口未持有该租约');
+      if (scope === 'workspace' && cwd) {
+        let incomingKey;
+        try {
+          incomingKey = canonicalizeDirectory(cwd).compareKey;
+        } catch {
+          const resolved = path.resolve(cwd);
+          incomingKey = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+        }
+        const heldResolved = path.resolve(held.target);
+        const heldFallback = process.platform === 'win32' ? heldResolved.toLowerCase() : heldResolved;
+        if (incomingKey !== held.compareKey && incomingKey !== heldFallback) {
+          throw new Error('当前窗口未持有该租约');
+        }
+      }
       manager.release(lease_id);
       leases.delete(lease_id);
       return { released: true, lease_id };
@@ -330,7 +401,7 @@ async function executeTool(name, args = {}) {
     const id = 'lease-' + randomUUID();
     const { lockFile, ...record } = await manager.acquireAsync({ taskId: id, executor: 'orch', cwd: target,
       mode, label, waitForLockMs: wait_seconds * 1000 });
-    leases.set(id, { manager, target });
+    leases.set(id, { manager, scope, target, compareKey: record.compareKey });
     return { ...record, scope, lease_id: id };
   }
   if (name === 'orch_worktree') {

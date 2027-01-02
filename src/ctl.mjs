@@ -37,14 +37,14 @@ if (args[0] === '--codex') {
   explicitExecutor = 'dsh';
 }
 
-let detectedAcp = 'dsh';
+let detectedAcp = null;
 try {
   const mode = resolveAcpMode(process.env);
-  if (mode === 'opencode') detectedAcp = 'opencode';
+  if (mode === 'opencode' || mode === 'dsh') detectedAcp = mode;
 } catch {
-  // 非法 ACP 环境变量在未显式指定执行器时保守回退为 dsh，避免影响只读巡检
+  // 非法 ACP 环境变量在未显式指定执行器时保守回退为 codex，避免影响只读巡检
 }
-const executor = explicitExecutor || detectedAcp;
+const executor = explicitExecutor || detectedAcp || 'codex';
 
 const locks = new WorkspaceLockManager(path.join(stateDir, 'locks'));
 const desktopLocks = new WorkspaceLockManager(path.join(stateDir, 'locks', 'desktop'));
@@ -120,8 +120,10 @@ function taskSummary({ taskId, executor, cwd, baseCwd, promptPreview }) {
 
 function printAll() {
   const activeInstances = [], runningTasks = [];
-  for (const name of ['codex', detectedAcp]) {
-    const track = new StateStore(name === 'codex' ? path.join(stateDir, 'codex') : stateDir);
+  const tracks = [['codex', path.join(stateDir, 'codex')], [detectedAcp || 'dsh', stateDir]];
+  for (const [name, trackDir] of tracks) {
+    const track = new StateStore(trackDir);
+    if (!fs.existsSync(track.instancesDir)) continue;
     for (const file of fs.readdirSync(track.instancesDir).filter(f => f.endsWith('.json'))) {
       try {
         const { pid, instanceId, startedAt, executor: activeExecutor } = JSON.parse(fs.readFileSync(path.join(track.instancesDir, file), 'utf8'));
@@ -159,9 +161,10 @@ function printStatus() {
     return;
   }
   const scopedTasks = (snap.tasks || []).filter(belongsToExecutor);
+  const scopedSessions = (snap.sessions || []).filter((s) => belongsToExecutor({ executor: s.executor }));
   console.log(`=== ${executor} 执行状态（更新时间：${snap.updatedAt}）===`);
   console.log(
-    `执行进程存活: ${snap.acpAlive} | 活跃会话数: ${snap.sessions?.length || 0} | 工作区锁: ${activeLocks.length} | 桌面锁: ${activeDesktopLocks.length}`,
+    `执行进程存活: ${snap.acpAlive} | 活跃会话数: ${scopedSessions.length} | 工作区锁: ${activeLocks.length} | 桌面锁: ${activeDesktopLocks.length}`,
   );
   if (activeLocks.length) {
     console.log('\n[活跃工作区锁]');
@@ -190,6 +193,11 @@ async function printLog(taskId) {
   const logFile = store.taskLogPath(taskId);
   if (!fs.existsSync(logFile)) {
     console.error(`未找到任务日志：${logFile}`);
+    process.exit(1);
+  }
+  const record = store.readTaskRecord(taskId, () => true);
+  if (record && !belongsToExecutor(record)) {
+    console.error(`任务 ${taskId} 归属执行器 ${record.executor || 'dsh'}，与当前选择的 ${executor} 不一致。`);
     process.exit(1);
   }
   const lines = createInterface({ input: fs.createReadStream(logFile, 'utf8'), crlfDelay: Infinity });
