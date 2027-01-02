@@ -112,11 +112,33 @@ export function prepareOpenCodeIsolationEnv({ stateDir, executable, env = proces
     : path.join(homeDir, '.local', 'share');
   const srcAuth = path.join(sourceDataHome, 'opencode', 'auth.json');
   const dstAuth = path.join(opencodeDataDir, 'auth.json');
+  const authMarker = path.join(opencodeDataDir, '.synced-auth-marker');
+  const credManifest = path.join(baseDir, '.synced-credentials.json');
 
   let authSynced = false;
+  let staleCredentialsDetected = false;
   withSqliteGate(path.join(baseDir, 'init.sqlite'), () => {
     if (isSamePath(srcAuth, dstAuth)) return;
     if (executable) authSynced = syncCredentials(executable, env, sourceDataHome, dataHome, stateHome);
+    // 仅记录凭据 SHA-256 哈希集合（绝不存明文），检测源已撤销但隔离库仍保留的旧凭据。
+    try {
+      const currentSource = credentialHashes(sourceDataHome);
+      const currentTarget = credentialHashes(dataHome);
+      let prevSynced = [];
+      if (fs.existsSync(credManifest)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(credManifest, 'utf8'));
+          if (Array.isArray(parsed)) prevSynced = parsed;
+        } catch { prevSynced = []; }
+      }
+      staleCredentialsDetected = prevSynced.some((h) => !currentSource.has(h) && currentTarget.has(h));
+      const nextManifest = [...currentSource].sort();
+      if (nextManifest.length > 0 || fs.existsSync(credManifest)) {
+        const tmpManifest = `${credManifest}.${process.pid}.tmp`;
+        fs.writeFileSync(tmpManifest, JSON.stringify(nextManifest), { mode: 0o600 });
+        fs.renameSync(tmpManifest, credManifest);
+      }
+    } catch { /* 诊断清单失败不影响主启动 */ }
     const lstat = fs.lstatSync(srcAuth, { throwIfNoEntry: false });
     if (lstat) {
       const stat = lstat.isSymbolicLink() ? fs.statSync(srcAuth, { throwIfNoEntry: false }) : lstat;
@@ -145,9 +167,15 @@ export function prepareOpenCodeIsolationEnv({ stateDir, executable, env = proces
           } catch {
             // Windows 或特定文件系统可能不支持 POSIX 权限位，忽略即可。
           }
+          try { fs.writeFileSync(authMarker, new Date().toISOString(), { mode: 0o600 }); } catch { /* ignore */ }
           authSynced = true;
         }
       }
+    } else if (fs.existsSync(authMarker) && fs.existsSync(dstAuth)) {
+      // 源 auth.json 已移除且隔离副本由本工具同步写入时，同步撤销该副本。
+      try { fs.unlinkSync(dstAuth); } catch { /* ignore */ }
+      try { fs.unlinkSync(authMarker); } catch { /* ignore */ }
+      authSynced = true;
     }
   }, { timeoutMs: 75_000 });
 
@@ -160,5 +188,6 @@ export function prepareOpenCodeIsolationEnv({ stateDir, executable, env = proces
     dataHome,
     stateHome,
     authSynced,
+    ...(staleCredentialsDetected ? { staleCredentialsDetected: true } : {}),
   };
 }

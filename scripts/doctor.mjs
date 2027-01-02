@@ -82,8 +82,16 @@ async function runDoctor() {
       : `${process.version} is older than required v${MIN_NODE.join('.')}`,
   });
 
+  const rawStateEnv = process.env.AGENT_LEAD_STATE_DIR?.trim() || process.env.GEMINI_DSH_STATE_DIR?.trim() || '';
   const defaultState = resolveStateDir(process.env, path.resolve(__dirname, '..', '.state'));
   const targetState = path.resolve(values['state-dir'] || defaultState);
+  if (!values['state-dir'] && rawStateEnv && !path.isAbsolute(rawStateEnv)) {
+    checks.push({
+      name: 'state_dir_env',
+      status: 'warn',
+      detail: `Relative state dir "${rawStateEnv}" resolved to ${targetState}; prefer an absolute path for deterministic multi-window locking`,
+    });
+  }
   // 在状态目录最近的现有祖先目录上验证磁盘事务，避免留下空目录。
   let probeDir = targetState;
   while (!fs.existsSync(probeDir) && path.dirname(probeDir) !== probeDir) probeDir = path.dirname(probeDir);

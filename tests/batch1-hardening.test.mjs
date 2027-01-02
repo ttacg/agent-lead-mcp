@@ -95,7 +95,11 @@ test('全机及执行器并发上限、异步等待、未停稳槽位和僵尸�
   assert.equal(b.listActiveSlots().length, 2);
   fs.writeFileSync(first.lockFile, JSON.stringify({ ...meta, pid: dead, childPid: dead }));
   assert.equal(b.listActiveSlots().length, 1);
+  // 纯只读观察不删除过期槽位文件，交由后续 acquireSlot() 在写事务内安全回收
+  assert.equal(fs.existsSync(first.lockFile), true);
+  b.acquireSlot({ taskId: '4', executor: 'codex' });
   assert.equal(fs.existsSync(first.lockFile), false);
+  b.releaseSlot('4');
   a.forceRelease('1');
   a.releaseSlot('3');
 });

@@ -9,12 +9,11 @@
 
 import { promisify } from 'node:util';
 import { execFile, execFileSync } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { publish } from './atomic-json.mjs';
 import { randomUUID } from 'node:crypto';
-import { WorkspaceLockManager, canonicalizeDirectory, directoriesOverlap, isProcessAlive } from './workspace-lock.mjs';
+import { WorkspaceLockManager, canonicalizeDirectory, directoriesOverlap, isProcessAlive, withSqliteGate } from './workspace-lock.mjs';
 import { isWithinDirectory, pathKey } from './context-files.mjs';
 import { resolveWorktreeGcEnabled } from './config.mjs';
 
@@ -459,9 +458,7 @@ export class WorktreeManager {
     const finished = task.status !== 'running';
     const inspection = finished ? inspected ?? this.inspect(readCurrent()) : null;
     const lastUsedAt = finished ? task.finishedAt : task.startedAt;
-    const gate = new DatabaseSync(this.worktreesDir + '.usage.sqlite');
-    try {
-      gate.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+    withSqliteGate(this.worktreesDir + '.usage.sqlite', () => {
       const m = readCurrent();
       const completing = finished && m.lastTaskId === task.taskId && m.lastTaskStatus === 'running';
       if (m.schemaVersion === 1 && m.worktreeId === id &&
@@ -475,11 +472,8 @@ export class WorktreeManager {
         }
         publish(this.#metaPath(id), m);
       }
-      gate.exec('COMMIT');
       Object.assign(task.worktree, m, inspection);
-    } finally {
-      gate.close();
-    }
+    }, { timeoutMs: 5000 });
   }
 
   #active(root) {

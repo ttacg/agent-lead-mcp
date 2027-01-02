@@ -169,6 +169,22 @@ export class LeaseStore {
     });
   }
 
+  /** 仅在租约的 sessionId 为空时绑定一次真实会话 ID，避免任意元数据补丁篡改身份。 */
+  bindSessionId(taskId, sessionId) {
+    if (!taskId || typeof sessionId !== 'string' || !sessionId.trim()) return false;
+    return this.gate(() => {
+      let updated = false;
+      for (const entry of this.held.values()) {
+        if (entry.taskId !== taskId || entry.sessionId) continue;
+        const { lockFile, ...record } = entry;
+        publish(lockFile, { ...record, sessionId });
+        entry.sessionId = sessionId;
+        updated = true;
+      }
+      return updated;
+    });
+  }
+
   forceRelease(taskId) {
     return this.release(taskId, true);
   }

@@ -89,7 +89,7 @@ export class StateStore {
         if (!line.includes('"task_end"')) continue;
         const event = JSON.parse(line);
         if (event.type === 'task_end' && event.taskId === taskId && event.sessionId &&
-            ['completed','failed','cancelled','timed_out','crashed'].includes(event.status)) {
+            ['completed','failed','cancelled','timed_out','crashed','unknown_stop'].includes(event.status)) {
           return { ...event, logPath: file, resultMissing: true };
         }
       }

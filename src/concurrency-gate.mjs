@@ -44,6 +44,20 @@ export class ConcurrencyGate extends LeaseStore {
   }
 
   listActiveSlots() {
-    return this.gate(() => this.scan({ slots: true }));
+    // 纯只读观察跳过 SQLite 写事务门禁且不清理过期文件，避免与 acquireSlot 产生竞争或无锁删文件。
+    return this.scan({ slots: true, pruneStale: false });
+  }
+
+  /** 无副作用的容量预检（仅用于 wait_for_lock_seconds=0 的早退优化，不替代正式 acquireSlot）。 */
+  checkCapacity(executor) {
+    const activeSlots = this.listActiveSlots();
+    const limit = this.limits.get(executor);
+    const used = activeSlots.filter(slot => slot.executor === executor).length;
+    if ((this.total && activeSlots.length >= this.total) || (limit && used >= limit)) {
+      const summary = activeSlots.map(describeOwner).join('；');
+      throw Object.assign(new Error(
+        `并发已满（全机 ${activeSlots.length}/${this.total || '不限'}，${executor} ${used}/${limit || '不限'}）：${summary}`),
+        { code: 'CONCURRENCY_LIMIT_REACHED', activeSlots });
+    }
   }
 }

@@ -10,7 +10,7 @@
  * - --codex-bin / --opencode-bin 保留裸命令名，不对裸命令名执行 path.resolve。
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -199,6 +199,21 @@ if (values.remove) {
   process.exit(0);
 }
 
+/** 计算目录内所有常规文件的相对路径 -> SHA-256 映射 */
+function hashTree(dir, base = dir, out = {}) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    const rel = path.relative(base, full).replaceAll('\\', '/');
+    if (rel === MANAGED_MARKER) continue;
+    if (entry.isDirectory()) {
+      hashTree(full, base, out);
+    } else if (entry.isFile()) {
+      out[rel] = createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+    }
+  }
+  return out;
+}
+
 const upgrading = !!fs.lstatSync(targetDir, { throwIfNoEntry: false });
 if (upgrading) {
   assertSafeManagedTarget(targetDir);
@@ -208,6 +223,26 @@ if (upgrading) {
     const renderedText = JSON.stringify(renderedMcpConfig, null, 2) + '\n';
     if (fs.existsSync(existingConfigPath) && fs.readFileSync(existingConfigPath, 'utf8') !== renderedText) {
       throw new Error(`目标插件目录已存在不同配置：${targetDir}。为避免覆盖自定义项，请确认后传入 --force。`);
+    }
+    const markerPath = path.join(targetDir, MANAGED_MARKER);
+    let prevFiles = null;
+    if (fs.existsSync(markerPath)) {
+      try {
+        const markerData = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+        if (markerData?.files && typeof markerData.files === 'object') prevFiles = markerData.files;
+      } catch { /* 旧版或非 JSON 标记按无清单处理 */ }
+    }
+    const baseline = prevFiles || {
+      ...hashTree(sourcePluginDir),
+      'mcp_config.json': createHash('sha256').update(renderedText).digest('hex'),
+    };
+    const current = hashTree(targetDir);
+    const changed = [];
+    for (const [rel, sha] of Object.entries(current)) {
+      if (!Object.hasOwn(baseline, rel) || baseline[rel] !== sha) changed.push(rel);
+    }
+    if (changed.length > 0) {
+      throw new Error(`目标插件目录存在新增或修改的自定义文件（${changed.slice(0, 10).join('、')}），为避免数据丢失请确认后传入 --force。`);
     }
   }
 }
@@ -237,7 +272,7 @@ if (!values['dry-run']) {
     // 先完整渲染临时目录，正式路径上只发布已就绪的插件。
     copyDir(sourcePluginDir, staging);
     fs.writeFileSync(path.join(staging, 'mcp_config.json'), JSON.stringify(renderedMcpConfig, null, 2) + '\n');
-    const marker = { managedBy: 'agent-lead-mcp', version: PACKAGE_VERSION, pluginName, serverName };
+    const marker = { managedBy: 'agent-lead-mcp', version: PACKAGE_VERSION, pluginName, serverName, files: hashTree(staging) };
     fs.writeFileSync(path.join(staging, MANAGED_MARKER), JSON.stringify(marker, null, 2) + '\n');
     if (upgrading) fs.renameSync(targetDir, backup);
     try {

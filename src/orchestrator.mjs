@@ -648,6 +648,8 @@ export class DeepSeekOrchestrator {
     if (isolation === 'worktree') {
       const { canonical: baseCwd } = canonicalizeDirectory(cwd);
       resolveContextFiles({ baseCwd, contextFiles: normalizedContextFiles });
+      // wait_for_lock_seconds=0 时先做无副作用容量预检，满槽则零 Git 开销早退；不改变正式锁序。
+      if (waitMs === 0) this.gate.checkCapacity(this.executor);
       const repoStatus = await this.worktrees.inspectRepoStatusAsync(baseCwd);
       if (repoStatus.dirty && !allowDirtyBase) {
         const paths = repoStatus.entries.slice(0, 10).map((entry) => entry.path);
@@ -830,6 +832,11 @@ export class DeepSeekOrchestrator {
         lockedSessionIds.add(session.sessionId);
       }
       this.#syncSessionPid(session.sessionId, dedicated || client);
+      if (!sessionId && session.sessionId) {
+        this.locks.bindSessionId(taskId, session.sessionId);
+        if (desktop) this.desktopLocks.bindSessionId(taskId, session.sessionId);
+        this.gate.bindSessionId(taskId, session.sessionId);
+      }
 
       if (activeWorktree) session.worktreeMeta = activeWorktree;
       if (session.activeTaskId) {
@@ -1487,7 +1494,11 @@ export class DeepSeekOrchestrator {
     this.#writeSnapshotSafe('stop_unconfirmed');
   }
 
-  async #stopClient(client, timeout, tasks) {
+  #stopClient(client, timeout, tasks) {
+    return this.#stopClientInternal(client, timeout, tasks);
+  }
+
+  async #stopClientInternal(client, timeout, tasks) {
     let reason;
     try {
       const result = await client.stop(timeout);
@@ -1496,6 +1507,26 @@ export class DeepSeekOrchestrator {
     } catch (err) { reason = err.message; }
     for (const task of tasks) {
       this.#markTaskStopUnconfirmed(task, reason, client);
+    }
+    // 仅绑定到原始 ChildProcess 实例的 exit 事件（绝不轮询 PID，杜绝 PID 复用误解锁）。
+    const child = (client?.rpc || client)?.child;
+    if (child && typeof child.once === 'function' && child.exitCode === null && child.signalCode === null) {
+      const tracked = tasks.map((t) => ({ task: t, taskId: t.taskId, sessionId: t.sessionId }));
+      const onLateExit = () => {
+        let releasedAny = false;
+        for (const item of tracked) {
+          if (this.warnings.get(item.taskId)?.code !== 'stop_unconfirmed') continue;
+          for (const manager of [this.locks, this.desktopLocks, this.gate, this.sessionLocks]) {
+            const key = manager === this.sessionLocks ? this.executor + '/' + item.sessionId : item.taskId;
+            try { manager.forceRelease(key); } catch { /* 留待人工或进程退出处理 */ }
+          }
+          if (item.task && typeof item.task === 'object') item.task.stopUnconfirmed = false;
+          this.warnings.delete(item.taskId);
+          releasedAny = true;
+        }
+        if (releasedAny) this.#writeSnapshotSafe('stop_confirmed_late');
+      };
+      child.once('exit', onLateExit);
     }
     return false;
   }

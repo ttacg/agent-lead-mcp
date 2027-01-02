@@ -26,7 +26,10 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
  * @returns {string}
  */
 export function resolveStateDir(env = process.env, fallbackDir = path.resolve(__dirname, '..', '.state')) {
-  return env.AGENT_LEAD_STATE_DIR?.trim() || env.GEMINI_DSH_STATE_DIR?.trim() || fallbackDir;
+  const raw = env.AGENT_LEAD_STATE_DIR?.trim() || env.GEMINI_DSH_STATE_DIR?.trim();
+  if (!raw) return fallbackDir;
+  // 相对路径锚定到包根目录，防止不同 cwd 启动的窗口分裂出独立锁域。
+  return path.isAbsolute(raw) ? raw : path.resolve(__dirname, '..', raw);
 }
 
 /**
