@@ -109,7 +109,8 @@ test('原子替换失败时保留正式 JSON，重试成功时发布新值', asy
   });
   assert.throws(() => publish(file, {}, false, { delayMs: 0, retries: 2 }), /busy/);
   assert.equal(failures, 3);
-  assert.throws(() => store.writeSnapshot({ tasks: [] }), /busy/);
+  assert.match(store.writeSnapshot({ tasks: [] }).rootSnapshotWarning, /busy/);
+  assert.ok(fs.existsSync(path.join(store.instancesDir, store.instanceId + '.json')));
   await assert.rejects(codex.request('session/set_config_option', {
     sessionId, configId: 'reasoning_effort', value: 'high',
   }), /busy/);

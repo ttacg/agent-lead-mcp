@@ -1,3 +1,4 @@
+import { withSqliteGate } from './workspace-lock.mjs';
 /**
  * OpenCode 数据与状态目录隔离辅助模块。
  *
@@ -113,7 +114,8 @@ export function prepareOpenCodeIsolationEnv({ stateDir, executable, env = proces
   const dstAuth = path.join(opencodeDataDir, 'auth.json');
 
   let authSynced = false;
-  if (!isSamePath(srcAuth, dstAuth)) {
+  withSqliteGate(path.join(baseDir, 'init.sqlite'), () => {
+    if (isSamePath(srcAuth, dstAuth)) return;
     if (executable) authSynced = syncCredentials(executable, env, sourceDataHome, dataHome, stateHome);
     const lstat = fs.lstatSync(srcAuth, { throwIfNoEntry: false });
     if (lstat) {
@@ -147,7 +149,7 @@ export function prepareOpenCodeIsolationEnv({ stateDir, executable, env = proces
         }
       }
     }
-  }
+  });
 
   return {
     enabled: true,

@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -96,7 +98,7 @@ test('CodexClient: 默认启用 ephemeral 与 --log-dir，关闭或重启后隐�
   fs.mkdirSync(cwd, { recursive: true });
 
   const c1 = new CodexClient({ stateDir, executable: 'codex' });
-  const expectedLogDir = path.join(stateDir, 'logs');
+  const expectedLogDir = path.join(stateDir, 'logs', c1.instanceId);
   assert.equal(c1.ephemeral, true);
   assert.equal(c1.logDir, expectedLogDir);
   assert.equal(fs.existsSync(expectedLogDir), true);
@@ -119,6 +121,7 @@ test('CodexClient: 默认启用 ephemeral 与 --log-dir，关闭或重启后隐�
 
   // 关闭后内存中已移除，session/list 应自动隐藏且显式 resume 给出友好引导
   await c1.request('session/close', { sessionId: 'thr-eph-1' });
+  assert.equal(fs.existsSync(path.join(stateDir, 'threads', 'thr-eph-1.json')), false);
   const listedAfterClose = await c1.request('session/list', { cwd });
   assert.equal(listedAfterClose.sessions.length, 0);
   await assert.rejects(
@@ -284,7 +287,7 @@ function makeAuthFixture(t) {
     NODE_OPTIONS: `--require="${script.replaceAll('\\', '/')}"`,
   };
   const prepare = (executable = process.execPath) => prepareOpenCodeIsolationEnv({ stateDir, env, executable });
-  return { db, env, prepare, calls };
+  return { db, env, prepare, calls, stateDir };
 }
 
 test('OpenCode SQLite: WAL 同步、跳过未变内容、源更新及目标凭据丢失后恢复', t => {
@@ -393,7 +396,7 @@ test('CodexClient.start: 自动探测老版本降级省略 --log-dir，新版本
   assert.equal(newClient.logDirActive, true);
   const idx = newArgs.indexOf('--log-dir');
   assert.ok(idx > newArgs.indexOf('app-server'));
-  assert.equal(newArgs[idx + 1], path.join(newState, 'logs'));
+  assert.equal(newArgs[idx + 1], path.join(newState, 'logs', newClient.instanceId));
 });
 
 test('DeepSeekOrchestrator: ephemeral 会话豁免短 TTL 回收并遵循宽上限与显式 0', async () => {
@@ -476,4 +479,20 @@ test('DeepSeekOrchestrator: ephemeral 会话豁免短 TTL 回收并遵循宽上�
     await Promise.all(orchs.map((o) => o.shutdown()));
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('OpenCode 并行冷启动只导入一次凭据并同步旧版文件', async t => {
+  const { env, calls, stateDir } = makeAuthFixture(t);
+  fs.writeFileSync(path.join(env.XDG_DATA_HOME, 'opencode', 'auth.json'), '{}');
+  const script = `
+    import { prepareOpenCodeIsolationEnv } from '${new URL('../src/opencode-isolation.mjs', import.meta.url)}';
+    const options = JSON.parse(process.argv[1]);
+    console.log(prepareOpenCodeIsolationEnv({ ...options, executable: process.execPath }).authSynced);
+  `;
+  const results = await Promise.all(Array.from({ length: 4 }, () =>
+    promisify(execFile)(process.execPath, ['--input-type=module', '-e', script, JSON.stringify({ env, stateDir })],
+      { windowsHide: true, timeout: 20000 })));
+  assert.deepEqual(results.map(r => r.stdout.trim()).sort(), ['false', 'false', 'false', 'true']);
+  assert.equal(fs.readFileSync(calls, 'utf8'), 'export import ');
+  assert.equal(fs.readFileSync(path.join(stateDir, 'opencode', 'data', 'opencode', 'auth.json'), 'utf8'), '{}');
 });

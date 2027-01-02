@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { execFileSync as defaultExecFileSync } from 'node:child_process';
 import { publish } from './atomic-json.mjs';
 import fs from 'node:fs';
@@ -9,6 +10,7 @@ import {
   resolveCodexBinEnv,
   resolveCodexEphemeral,
   resolveCodexLogDir,
+  resolveCodexLogRetentionDays,
   resolveSandboxProxy,
 } from './config.mjs';
 import { canonicalizeDirectory } from './workspace-lock.mjs';
@@ -19,6 +21,35 @@ const CONTROL_RPC_TIMEOUT_MS = 30_000;
 // Opening another thread can queue behind native startup while a turn runs.
 // Keep cancellation and other controls on their shorter deadline.
 const THREAD_OPEN_TIMEOUT_MS = 90_000;
+export function truncateHeadTail(text, maxChars = 1500) {
+  if (text.length <= maxChars) return text;
+  const marker = '\n…中间内容已省略…\n';
+  if (maxChars <= marker.length) return text.slice(0, Math.max(0, maxChars));
+  const head = Math.ceil((maxChars - marker.length) / 2);
+  return text.slice(0, head) + marker + text.slice(text.length - (maxChars - marker.length - head));
+}
+
+function pruneLogs(root, current, days) {
+  if (!days) return;
+  const cutoff = Date.now() - days * 86400000;
+  try {
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.toLowerCase() === current.toLowerCase()) continue;
+      const dir = path.join(root, entry.name);
+      try {
+        if (fs.lstatSync(dir).mtimeMs >= cutoff) continue;
+        // 仅移除空目录或全部由过期日志组成的目录，不跟随链接或递归删除。
+        const files = fs.readdirSync(dir, { withFileTypes: true });
+        if (!files.every(f => f.isFile() && /\.log(?:[.-][\d.-]+)?$/i.test(f.name)
+          && fs.lstatSync(path.join(dir, f.name)).mtimeMs < cutoff)) continue;
+        for (const file of files) fs.unlinkSync(path.join(dir, file.name));
+        fs.rmdirSync(dir);
+      } catch { /* 目录可能仍被其他实例占用。 */ }
+    }
+  } catch { /* 日志清理失败不影响启动。 */ }
+}
+
+const DEFAULT_LOG_DIR = Symbol('default');
 const logDirSupportCache = new Map();
 const logDirWarnedExecutables = new Set();
 
@@ -176,20 +207,25 @@ export class CodexClient {
     subagents = false,
     desktopDrainTimeoutMs = 5000,
     ephemeral = resolveCodexEphemeral(process.env),
-    logDir = resolveCodexLogDir(process.env, path.join(stateDir, 'logs')),
+    instanceId = randomUUID().slice(0, 12),
+    logDir = resolveCodexLogDir(process.env, DEFAULT_LOG_DIR),
     execFileSync = defaultExecFileSync,
     supportsLogDir = null,
   }) {
     this.profile = { desktop, subagents };
     this.desktopDrainTimeoutMs = desktopDrainTimeoutMs;
     this.ephemeral = Boolean(ephemeral);
-    this.logDir = logDir || null;
+    if (typeof instanceId !== 'string' || !/^[\w-]+$/.test(instanceId)) throw new Error('无效的实例 ID。');
+    this.instanceId = instanceId;
+    const logs = path.join(stateDir, 'logs');
+    this.logDir = logDir === DEFAULT_LOG_DIR ? path.join(logs, instanceId) : logDir || null;
     this.execFileSync = execFileSync;
     this.supportsLogDirOverride = supportsLogDir;
     this.logDirActive = Boolean(this.logDir && supportsLogDir !== false);
     this.threadDir = path.join(stateDir, 'threads');
     fs.mkdirSync(this.threadDir, { recursive: true });
     if (this.logDirActive) fs.mkdirSync(this.logDir, { recursive: true });
+    if (this.logDirActive && logDir === DEFAULT_LOG_DIR) pruneLogs(logs, instanceId, resolveCodexLogRetentionDays());
     this.threads = new Map();
     this.turns = new Map();
     this.catalogPromise = null;
@@ -324,7 +360,7 @@ export class CodexClient {
 
   #savedThread(id) {
     const file = this.#threadFile(id);
-    if (!fs.existsSync(file)) throw new Error('该 Codex 会话不属于 Gemini 主控。');
+    if (!fs.existsSync(file)) throw new Error('该 Codex 会话不属于 Gemini 主控或记录已清理。无痕会话（ephemeral）关闭后不可恢复，可通过 handoff_from 继承摘要或设置 AGENT_LEAD_CODEX_EPHEMERAL=0 启用持久会话。');
     return JSON.parse(fs.readFileSync(file, 'utf8'));
   }
 
@@ -453,6 +489,7 @@ export class CodexClient {
         return this.#prompt(record, params);
       case 'session/close':
         await this.rpc.request('thread/unsubscribe', { threadId: sessionId }, { timeoutMs: CONTROL_RPC_TIMEOUT_MS });
+        if (record?.ephemeral === true) fs.rmSync(this.#threadFile(sessionId), { force: true });
         this.threads.delete(sessionId);
         return {};
       default:
@@ -642,7 +679,9 @@ export class CodexClient {
       const exitFailed = item.type === 'commandExecution'
         && item.exitCode !== undefined && item.exitCode !== null && item.exitCode !== 0;
       const status = item.status === 'failed' || exitFailed ? 'failed' : (item.status || 'completed');
-      const outputText = item.error?.message
+      const outputText = status === 'failed'
+        ? truncateHeadTail(item.error?.message || fileSummary || item.aggregatedOutput || mcpText || (exitFailed ? `exitCode=${item.exitCode}` : ''))
+        : item.error?.message
         || fileSummary
         || item.aggregatedOutput?.slice(-1500)
         || mcpText?.slice(-1500)

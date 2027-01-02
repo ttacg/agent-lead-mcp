@@ -260,3 +260,19 @@ export function classifyProxyUrl(raw) {
     return { valid: false, hasCredentials: text.includes('@'), hasQueryOrHash: false, isLoopback: false, sanitized: null };
   }
 }
+
+export function resolveMaxConcurrentTasks(env = process.env) {
+  return parseNonNegativeInt(env.AGENT_LEAD_MAX_CONCURRENT_TASKS, 6, 'AGENT_LEAD_MAX_CONCURRENT_TASKS');
+}
+
+export function resolveMaxCodexTasks(env = process.env) {
+  return parseNonNegativeInt(env.AGENT_LEAD_MAX_CODEX_TASKS, 3, 'AGENT_LEAD_MAX_CODEX_TASKS');
+}
+
+export function resolveMaxOpenCodeTasks(env = process.env) {
+  return parseNonNegativeInt(env.AGENT_LEAD_MAX_OPENCODE_TASKS, 4, 'AGENT_LEAD_MAX_OPENCODE_TASKS');
+}
+
+export function resolveCodexLogRetentionDays(env = process.env) {
+  return parseNonNegativeInt(env.AGENT_LEAD_CODEX_LOG_RETENTION_DAYS, 7, 'AGENT_LEAD_CODEX_LOG_RETENTION_DAYS');
+}

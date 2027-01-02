@@ -8,15 +8,24 @@ import { publish } from './atomic-json.mjs';
  * 3. 通过轻量的取消请求文件（cancel/<taskId>.req）支持用户从独立终端随时停止在途任务。
  */
 
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isProcessAlive } from './workspace-lock.mjs';
 
+const INSTANCE_ID = randomUUID();
+const STARTED_AT = new Date(Date.now() - process.uptime() * 1000).toISOString();
+
 export class StateStore {
+  #cache;
+
   /**
    * @param {string} baseDir 状态根目录（默认项目下的 .state）
    */
-  constructor(baseDir) {
+  constructor(baseDir, { instanceId = INSTANCE_ID } = {}) {
+    if (typeof instanceId !== 'string' || !/^[\w-]+$/.test(instanceId)) throw new Error('无效的实例 ID。');
+    this.instanceId = instanceId;
+    this.startedAt = STARTED_AT;
     this.baseDir = path.resolve(baseDir);
     this.tasksDir = path.join(this.baseDir, 'tasks');
     this.cancelDir = path.join(this.baseDir, 'cancel');
@@ -124,24 +133,45 @@ export class StateStore {
   writeSnapshot(snapshot) {
     const record = {
       schemaVersion: 1,
+      ...snapshot,
       updatedAt: new Date().toISOString(),
       pid: process.pid,
-      ...snapshot,
+      instanceId: this.instanceId,
+      startedAt: this.startedAt,
     };
-    publish(path.join(this.instancesDir, process.pid + '.json'), record);
-    publish(this.snapshotPath, record);
+    publish(path.join(this.instancesDir, this.instanceId + '.json'), record);
+    this.#cache = null;
+    try {
+      publish(this.snapshotPath, record, false, { retries: 0 });
+    } catch (error) {
+      return { rootSnapshotWarning: error.message };
+    }
   }
 
   /**
    * 读取最新的编排器状态快照。
    */
-  readSnapshot() {
+  readSnapshot({ maxAgeMs = 0 } = {}) {
+    if (maxAgeMs > 0 && this.#cache && performance.now() - this.#cache.time < maxAgeMs) {
+      return structuredClone(this.#cache.value);
+    }
+    const value = this.#aggregate();
+    this.#cache = { time: performance.now(), value };
+    return structuredClone(value);
+  }
+
+  #aggregate() {
     const instanceFiles = fs.readdirSync(this.instancesDir)
-      .filter((name) => /^\d+\.json$/.test(name))
+      .filter((name) => name.endsWith('.json'))
       .map((name) => path.join(this.instancesDir, name));
-    const files = [this.snapshotPath, ...instanceFiles];
+    const files = [...instanceFiles, this.snapshotPath];
     const records = files.flatMap((file) => {
-      try { return [{ file, data: JSON.parse(fs.readFileSync(file, 'utf8')) }]; } catch { return []; }
+      try {
+        const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (!Number.isSafeInteger(data?.pid) || data.pid <= 0 || typeof data.updatedAt !== 'string'
+          || !Array.isArray(data.tasks ?? []) || !Array.isArray(data.sessions ?? [])) return [];
+        return [{ file, data }];
+      } catch { return []; }
     }).sort((a, b) => b.data.updatedAt.localeCompare(a.data.updatedAt));
     if (!records.length) return null;
     // 温和回收：仅保留最近 20 份已退出进程的历史实例快照，防止目录长期堆积
@@ -153,7 +183,9 @@ export class StateStore {
         try { fs.rmSync(rec.file, { force: true }); } catch { /* 忽略并发删除 */ }
       }
     }
-    const all = records.map((rec) => rec.data);
+    // 同一实例以独立文件为准，避免公共文件写入失败后重新引入过期会话。
+    const ids = new Set(records.filter(r => r.file !== this.snapshotPath).map(r => r.data.instanceId).filter(Boolean));
+    const all = records.filter(r => r.file !== this.snapshotPath || !ids.has(r.data.instanceId)).map(r => r.data);
     const alive = all.filter((entry) => isProcessAlive(entry.pid));
     const tasks = new Map();
     for (const entry of all) {
@@ -165,7 +197,7 @@ export class StateStore {
     }
     const sessions = new Map(alive.flatMap((entry) => (entry.sessions || []).map((session) => [session.sessionId, session])));
     return { ...all[0], acpAlive: alive.some((entry) => entry.acpAlive), sessions: [...sessions.values()],
-      tasks: [...tasks.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)) };
+      tasks: [...tasks.values()].sort((a, b) => String(b.startedAt).localeCompare(String(a.startedAt))) };
   }
 
   /**

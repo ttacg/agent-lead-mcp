@@ -9,7 +9,8 @@
  * 4. 捕获子进程崩溃与 stderr 诊断缓冲，向上层抛出可恢复的故障事件。
  */
 
-import { spawn } from 'node:child_process';
+import path from 'node:path';
+import { execFile, spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { PACKAGE_VERSION } from './config.mjs';
 
@@ -18,6 +19,12 @@ const DEFAULT_DSH_BIN = process.env.DSH_BIN_PATH || '';
 const DEFAULT_DSH_PROFILE = process.env.DSH_PROFILE || 'gemini-lead';
 
 export class DshAcpClient {
+  #spawned;
+
+  getChildPid() {
+    return this.child?.pid ?? null;
+  }
+
   /**
    * @param {object} [options]
    * @param {string} [options.executable] 可执行程序路径（默认 DeepSeek Harness.exe）
@@ -89,6 +96,7 @@ export class DshAcpClient {
       windowsHide: true,
     });
     this.child = child;
+    this.#spawned = { child, pid: child.pid };
     child.stdin.on('error', (error) => this.#rejectAllPending(error));
 
     const stdoutRl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -237,6 +245,18 @@ export class DshAcpClient {
         await wait(graceMs);
         for (const [signal, ms] of [['SIGTERM', termWaitMs], ['SIGKILL', killWaitMs]]) {
           if (stopped) break;
+          if (signal === 'SIGKILL' && process.platform === 'win32' && this.#spawned?.child === child
+            && this.#spawned.pid === pid && Number.isSafeInteger(pid) && pid > 0
+            && child.exitCode === null && child.signalCode === null) {
+            // 父进程退出后无法再按其 PID 定位进程树，先尝试整树停止。
+            const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+            await new Promise(resolve => {
+              execFile(taskkill, ['/PID', String(pid), '/T', '/F'],
+                { windowsHide: true, timeout: Math.max(1, killWaitMs) }, () => resolve());
+            });
+            // 包括进程已不存在的返回码在内，均以子进程退出事件确认结果。
+            if (stopped) break;
+          }
           try { child.kill(signal); } catch { /* 以退出事件为准。 */ }
           await wait(ms);
         }
@@ -251,6 +271,7 @@ export class DshAcpClient {
           if (!stream?.destroyed) stream?.destroy?.();
         }
         if (this.child === child) this.child = null;
+        if (this.#spawned?.child === child) this.#spawned = null;
       }
     }
   }
