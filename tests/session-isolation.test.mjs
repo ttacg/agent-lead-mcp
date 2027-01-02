@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import {
   resolveCodexEphemeral,
   resolveCodexLogDir,
@@ -231,6 +232,93 @@ test('prepareOpenCodeIsolationEnv: 目录隔离、auth.json 同步/跳过、开�
   });
   assert.equal(resCustom.dataHome, path.join(customDir, 'data'));
   assert.equal(resCustom.stateHome, path.join(customDir, 'state'));
+});
+
+// 以 Node 预加载脚本模拟独立 CLI，实际走子进程、stdin/stdout 与 SQLite WAL。
+function makeAuthFixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-auth-'));
+  const sourceHome = path.join(root, 'source');
+  const stateDir = path.join(root, 'lead');
+  const script = path.join(root, 'auth.cjs');
+  const calls = path.join(root, 'calls');
+  fs.mkdirSync(path.join(sourceHome, 'opencode'), { recursive: true });
+  const db = new DatabaseSync(path.join(sourceHome, 'opencode', 'opencode.db'));
+  t.after(() => {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  db.exec(`PRAGMA journal_mode=WAL;
+    CREATE TABLE credential(integration_id TEXT PRIMARY KEY, value TEXT, active INTEGER);
+    INSERT INTO credential VALUES ('opencode-go', 'private-test-value', 1);`);
+  fs.writeFileSync(script, `
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { DatabaseSync } = require('node:sqlite');
+    const { XDG_DATA_HOME, XDG_STATE_HOME, CALLS, FAIL } = process.env;
+    const [, command, action, flag] = process.argv;
+    if (path.basename(command) !== 'auth' || flag !== '--standalone') process.exit(2);
+    fs.appendFileSync(CALLS, action + ' ');
+    if (FAIL === 'legacy') {
+      console.error('Unknown argument: standalone');
+      process.exit(1);
+    }
+    const db = new DatabaseSync(path.join(XDG_DATA_HOME, 'opencode', 'opencode.db'));
+    if (action === 'export') {
+      const row = db.prepare('SELECT * FROM credential').get();
+      fs.writeSync(1, JSON.stringify(row));
+    } else {
+      if (XDG_STATE_HOME !== path.join(path.dirname(XDG_DATA_HOME), 'state')) process.exit(3);
+      const row = JSON.parse(fs.readFileSync(0, 'utf8'));
+      if (FAIL === 'import') {
+        console.error(row.value);
+        process.exit(4);
+      }
+      db.exec('CREATE TABLE IF NOT EXISTS credential(integration_id TEXT PRIMARY KEY, value TEXT, active INTEGER)');
+      if (!FAIL) db.prepare('INSERT OR REPLACE INTO credential VALUES (?, ?, 1)').run(row.integration_id, row.value);
+    }
+    db.close();
+    process.exit(0);
+  `);
+  const env = {
+    XDG_DATA_HOME: sourceHome, CALLS: calls,
+    NODE_OPTIONS: `--require="${script.replaceAll('\\', '/')}"`,
+  };
+  const prepare = (executable = process.execPath) => prepareOpenCodeIsolationEnv({ stateDir, env, executable });
+  return { db, env, prepare, calls };
+}
+
+test('OpenCode SQLite: WAL 同步、跳过未变内容、源更新及目标凭据丢失后恢复', t => {
+  const { db, prepare, calls } = makeAuthFixture(t);
+  const result = prepare();
+  assert.equal(result.authSynced, true);
+  assert.doesNotMatch(JSON.stringify(result), /private-test-value/);
+  assert.equal(prepare().authSynced, false);
+  assert.equal(fs.readFileSync(calls, 'utf8'), 'export import ');
+  db.exec("UPDATE credential SET value = 'rotated'");
+  assert.equal(prepare().authSynced, true);
+  const target = new DatabaseSync(path.join(result.dataHome, 'opencode', 'opencode.db'));
+  try {
+    assert.equal(target.prepare('SELECT value FROM credential').get().value, 'rotated');
+    target.exec('DELETE FROM credential');
+  } finally {
+    target.close();
+  }
+  assert.equal(prepare().authSynced, true);
+  assert.equal(prepare().authSynced, false);
+});
+
+test('OpenCode SQLite: CLI 缺失或不支持时降级，导入错误脱敏并校验实际写入', t => {
+  const { env, prepare } = makeAuthFixture(t);
+  assert.equal(prepare(path.join(env.XDG_DATA_HOME, 'missing')).authSynced, false);
+  env.FAIL = 'legacy';
+  assert.equal(prepare().authSynced, false);
+  env.FAIL = 'import';
+  assert.throws(() => prepare(), error => {
+    assert.doesNotMatch(error.stack + JSON.stringify(error), /private-test-value/);
+    return /auth import --standalone failed \(4\)/.test(error.message);
+  });
+  env.FAIL = 'noop';
+  assert.throws(() => prepare(), /credential verification failed/);
 });
 
 test('supportsCodexLogDir: 探测新旧版本与异常降级，并缓存结果', () => {

@@ -274,7 +274,7 @@ orch_worktree({ "action": "cleanup", "task_id": "task-ui", "delete_branch": true
 | `AGENT_LEAD_SANDBOX_PROXY` | `GEMINI_SANDBOX_PROXY` | *（空）* | Windows 离线 Codex 沙箱命令需清空的回环 HTTP(S) 代理标记 |
 | `AGENT_LEAD_CODEX_EPHEMERAL` | `GEMINI_CODEX_EPHEMERAL` | `1` | 默认启用 Codex 原生无痕线程（`ephemeral: true`），避免桌面端未读刷屏与 C 盘 rollout 堆积；同进程存活期内豁免 30 分钟短 TTL 自动回收（宽松上限 32），设 `0` 恢复跨重启 `thread/resume` |
 | `AGENT_LEAD_CODEX_LOG_DIR` | `GEMINI_CODEX_LOG_DIR` | `<stateDir>/codex/logs` | 将 Codex App Server 的 `logs_2.sqlite` 导流到状态目录（启动前自动探测并在旧版 Codex CLI 上降级省略）；设为 `0`/`off`/`none` 恢复默认位置 |
-| `AGENT_LEAD_OPENCODE_ISOLATE_DATA` | `GEMINI_OPENCODE_ISOLATE_DATA` | `1` | 默认隔离 OpenCode 的 `XDG_DATA_HOME` 与 `XDG_STATE_HOME`（保留配置与静态缓存，按需同步 `auth.json`） |
+| `AGENT_LEAD_OPENCODE_ISOLATE_DATA` | `GEMINI_OPENCODE_ISOLATE_DATA` | `1` | 默认隔离 OpenCode 的 `XDG_DATA_HOME` 与 `XDG_STATE_HOME`，共享配置与静态缓存。SQLite 活跃凭据缺失或变化时，通过 v2.6+ CLI 的 standalone 导出和导入命令在内存中同步，兼容旧版 `auth.json`。 |
 | `AGENT_LEAD_OPENCODE_DATA_DIR` | `GEMINI_OPENCODE_DATA_DIR` | `<stateDir>/opencode` | 自定义 OpenCode 隔离数据根目录 |
 | `AGENT_LEAD_WORKTREE_GC` | `GEMINI_LEAD_WORKTREE_GC` | 关闭 | 设为 `1` 后每小时最多一次自动清理可安全回收的过期工作树 |
 | `DSH_PERMISSION_MODE` | — | `workspace-write` | 可选 DSH 兼容模式权限预设（`workspace-write` 或 `danger-full-access`） |

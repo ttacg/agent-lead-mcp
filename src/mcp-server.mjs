@@ -34,9 +34,10 @@ const dsh = enabled ? new DeepSeekOrchestrator({
   stateDir: DEFAULT_STATE_DIR, worktreeManager: worktrees, openCode, executor: prefix,
   ...(openCode ? {
     clientFactory: (hooks) => {
-      const isolation = prepareOpenCodeIsolationEnv({ stateDir: DEFAULT_STATE_DIR });
+      const executable = resolveOpenCodeBin(process.env);
+      const isolation = prepareOpenCodeIsolationEnv({ stateDir: DEFAULT_STATE_DIR, executable });
       return new DshAcpClient({
-        executable: resolveOpenCodeBin(process.env),
+        executable,
         args: ['acp'],
         label: 'OpenCode ACP',
         env: { ELECTRON_RUN_AS_NODE: null, ...isolation.env },

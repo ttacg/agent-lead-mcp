@@ -9,6 +9,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { resolveOpenCodeDataDir, resolveOpenCodeIsolateData } from './config.mjs';
 
 /**
@@ -23,17 +26,74 @@ function isSamePath(a, b) {
   return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
 }
 
+// 通过 SQLite 读取已提交的 WAL，忽略导入时重新生成的行号和时间戳。
+function credentialHashes(home) {
+  const file = path.join(home, 'opencode', 'opencode.db');
+  if (!fs.existsSync(file)) return new Set();
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 2000');
+    const columns = db.prepare('PRAGMA table_info(credential)').all().map(row => row.name);
+    if (!columns.includes('integration_id') || !columns.includes('value')) return new Set();
+    const active = columns.includes('active') ? ' WHERE active = 1' : '';
+    const rows = db.prepare('SELECT integration_id, value FROM credential' + active).all();
+    return new Set(rows.map(row => createHash('sha256').update(JSON.stringify(row)).digest('hex')));
+  } finally {
+    db.close();
+  }
+}
+
+// stdout 和 stderr 都可能含密钥。仅报告操作名和退出状态，不转发原始异常或输出。
+function runAuth(executable, action, env, input) {
+  const result = spawnSync(executable, ['auth', action, '--standalone'], {
+    env, input, windowsHide: true, timeout: 30_000, maxBuffer: 8 * 1024 * 1024,
+  });
+  if (result.error?.code === 'ENOENT') return null;
+  if (result.error || result.status !== 0) {
+    if (!result.error && /unknown (command|argument|option)|unrecognized (command|option)|invalid choice|opencode auth (login|logout)/i.test(result.stderr)) {
+      return null;
+    }
+    throw new Error(`OpenCode auth ${action} --standalone failed (${result.error?.code ?? result.status ?? result.signal})`);
+  }
+  return result.stdout;
+}
+
+function syncCredentials(executable, env, sourceHome, dataHome, stateHome) {
+  const source = credentialHashes(sourceHome);
+  if (!source.size) return false;
+  const matches = () => {
+    const target = credentialHashes(dataHome);
+    return [...source].every(hash => target.has(hash));
+  };
+  if (matches()) return false;
+
+  const childEnv = { ...env };
+  delete childEnv.ELECTRON_RUN_AS_NODE;
+  const input = runAuth(executable, 'export', { ...childEnv, XDG_DATA_HOME: sourceHome });
+  if (!input) return false;
+  try {
+    if (!runAuth(executable, 'import', {
+      ...childEnv, XDG_DATA_HOME: dataHome, XDG_STATE_HOME: stateHome,
+    }, input)) return false;
+  } finally {
+    input.fill(0);
+  }
+  if (!matches()) throw new Error('OpenCode auth import --standalone: credential verification failed');
+  return true;
+}
+
 /**
- * 准备 OpenCode ACP 子进程的隔离环境变量与目录，并按需安全同步 auth.json。
+ * 准备 OpenCode ACP 子进程的隔离环境变量与目录，按需同步 SQLite 凭据或旧版 auth.json。
  * 绝不打印或返回任何凭据内容。
  *
  * @param {object} options
  * @param {string} options.stateDir 编排器状态根目录
+ * @param {string} [options.executable] OpenCode CLI 路径或命令名
  * @param {NodeJS.ProcessEnv} [options.env] 环境变量来源（默认 process.env）
  * @param {string} [options.homeDir] 用户主目录（默认 os.homedir()）
  * @returns {{ enabled: boolean, env: Record<string, string>, dataHome: string | null, stateHome: string | null, authSynced: boolean }}
  */
-export function prepareOpenCodeIsolationEnv({ stateDir, env = process.env, homeDir = os.homedir() }) {
+export function prepareOpenCodeIsolationEnv({ stateDir, executable, env = process.env, homeDir = os.homedir() }) {
   if (!resolveOpenCodeIsolateData(env)) {
     return { enabled: false, env: {}, dataHome: null, stateHome: null, authSynced: false };
   }
@@ -54,6 +114,7 @@ export function prepareOpenCodeIsolationEnv({ stateDir, env = process.env, homeD
 
   let authSynced = false;
   if (!isSamePath(srcAuth, dstAuth)) {
+    if (executable) authSynced = syncCredentials(executable, env, sourceDataHome, dataHome, stateHome);
     const lstat = fs.lstatSync(srcAuth, { throwIfNoEntry: false });
     if (lstat) {
       const stat = lstat.isSymbolicLink() ? fs.statSync(srcAuth, { throwIfNoEntry: false }) : lstat;
@@ -71,7 +132,7 @@ export function prepareOpenCodeIsolationEnv({ stateDir, env = process.env, homeD
         if (needsWrite) {
           const tmpAuth = `${dstAuth}.${process.pid}.tmp`;
           try {
-            fs.writeFileSync(tmpAuth, srcBuf);
+            fs.writeFileSync(tmpAuth, srcBuf, { mode: 0o600 });
             fs.renameSync(tmpAuth, dstAuth);
           } catch (err) {
             try { fs.unlinkSync(tmpAuth); } catch { /* ignore cleanup error */ }
