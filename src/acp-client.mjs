@@ -243,18 +243,29 @@ export class DshAcpClient {
         child.once('close', onExit);
         try { child.stdin.end(); } catch { /* 管道可能已关闭，继续等待退出。 */ }
         await wait(graceMs);
+        let treeKilled = false;
+        if (!stopped && process.platform === 'win32' && this.#spawned?.child === child
+          && this.#spawned.pid === pid && Number.isSafeInteger(pid) && pid > 0
+          && child.exitCode === null && child.signalCode === null) {
+          // Windows 下 child.kill('SIGTERM') 会直接硬杀父进程导致跳过整树清理，先执行 taskkill /T /F。
+          treeKilled = true;
+          const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+          await new Promise(resolve => {
+            execFile(taskkill, ['/PID', String(pid), '/T', '/F'],
+              { windowsHide: true, timeout: Math.max(1, termWaitMs + killWaitMs) }, () => resolve());
+          });
+          await wait(termWaitMs);
+        }
         for (const [signal, ms] of [['SIGTERM', termWaitMs], ['SIGKILL', killWaitMs]]) {
           if (stopped) break;
-          if (signal === 'SIGKILL' && process.platform === 'win32' && this.#spawned?.child === child
+          if (!treeKilled && signal === 'SIGKILL' && process.platform === 'win32' && this.#spawned?.child === child
             && this.#spawned.pid === pid && Number.isSafeInteger(pid) && pid > 0
             && child.exitCode === null && child.signalCode === null) {
-            // 父进程退出后无法再按其 PID 定位进程树，先尝试整树停止。
             const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
             await new Promise(resolve => {
               execFile(taskkill, ['/PID', String(pid), '/T', '/F'],
                 { windowsHide: true, timeout: Math.max(1, killWaitMs) }, () => resolve());
             });
-            // 包括进程已不存在的返回码在内，均以子进程退出事件确认结果。
             if (stopped) break;
           }
           try { child.kill(signal); } catch { /* 以退出事件为准。 */ }

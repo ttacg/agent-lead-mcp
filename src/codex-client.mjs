@@ -705,21 +705,27 @@ export class CodexClient {
     } else if (method === 'turn/completed') {
       const turn = params?.turn || {};
       if (active.id && turn.id && active.id !== turn.id) return;
-      if (!active.finalEmitted && Array.isArray(turn.items)) {
-        const finalText = turn.items
-          .filter((entry) => entry?.type === 'agentMessage' && entry?.phase === 'final_answer' && entry?.text)
-          .map((entry) => entry.text)
-          .join('\n\n');
-        if (finalText) {
-          active.finalEmitted = true;
-          emit('agent_final_message', { content: text(finalText) });
-        }
-      }
+      let auditError = null;
       const errObj = turn.error;
       const errMsg = typeof errObj === 'string'
         ? errObj
         : (errObj?.message || (errObj ? JSON.stringify(errObj) : null));
-      active.finish({ stopReason: turn.status || 'completed', error: errMsg });
+      try {
+        if (!active.finalEmitted && Array.isArray(turn.items)) {
+          const finalText = turn.items
+            .filter((entry) => entry?.type === 'agentMessage' && entry?.phase === 'final_answer' && entry?.text)
+            .map((entry) => entry.text)
+            .join('\n\n');
+          if (finalText) {
+            active.finalEmitted = true;
+            emit('agent_final_message', { content: text(finalText) });
+          }
+        }
+      } catch (err) {
+        auditError = err?.message || String(err);
+      } finally {
+        active.finish({ stopReason: turn.status || 'completed', error: errMsg, ...(auditError ? { auditError } : {}) });
+      }
     }
   }
 }

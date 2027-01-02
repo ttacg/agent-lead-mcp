@@ -122,6 +122,9 @@ export class DeepSeekOrchestrator {
     /** @type {Map<string, any>} */
     this.tasks = new Map();
 
+    /** @type {Map<string, { taskId: string, getDedicated: () => any, getSessionId: () => string | null, done: Promise<void>, resolveDone: () => void }>} */
+    this.startingTasks = new Map();
+
     this.shuttingDown = false;
     /** @type {Promise<void> | null} */
     this.evictPromise = null;
@@ -199,18 +202,29 @@ export class DeepSeekOrchestrator {
     return result;
   }
 
-  #claimSession(sessionId, cwd) {
+  #claimSession(sessionId, cwd, childPid = null) {
     if (typeof sessionId !== 'string' || !sessionId.trim()) throw new Error('无效会话 ID');
     const taskId = this.executor + '/' + sessionId;
     const leases = this.sessionLocks;
-    if (leases.held.has(taskId) && !leases.held.get(taskId).stopUnconfirmed) return;
+    if (leases.held.has(taskId) && !leases.held.get(taskId).stopUnconfirmed) {
+      if (Number.isInteger(childPid) && childPid > 0) leases.updateLockMeta(taskId, { childPid });
+      return;
+    }
     leases.gate(() => {
       const owner = leases.scan().find(l => l.taskId === taskId);
       if (owner) throw Object.assign(new Error('SESSION_BUSY：' + describeOwner(owner)), {
         code: 'SESSION_BUSY', conflict: owner,
       });
-      leases.saveLease({ taskId, sessionId, cwd, executor: this.executor }, {}, taskId);
+      leases.saveLease({ taskId, sessionId, cwd, executor: this.executor }, Number.isInteger(childPid) && childPid > 0 ? { childPid } : {}, taskId);
     });
+  }
+
+  /** 将真实执行器子进程 PID 同步写入会话租约，防止主进程异常退出后会话锁被误回收。 */
+  #syncSessionPid(sessionId, owner) {
+    if (!sessionId || !owner) return;
+    const childPid = (owner.rpc || owner).getChildPid?.();
+    if (!Number.isInteger(childPid) || childPid <= 0) return;
+    this.sessionLocks.updateLockMeta(this.executor + '/' + sessionId, { childPid });
   }
 
   #releaseSession(sid) {
@@ -382,6 +396,7 @@ export class DeepSeekOrchestrator {
 
       try {
         if (!dedicated) record.client = client;
+        this.#syncSessionPid(record.sessionId, dedicated || client);
         // 显式打开仅登记下一轮的放宽请求，成功完成前保留原沙箱。
         if (!_deferSandboxWiden && sandbox) {
           record.pendingSandbox = record.sandbox === 'read-only' && sandbox === 'workspace-write' ? sandbox : null;
@@ -699,6 +714,20 @@ export class DeepSeekOrchestrator {
       this.pendingSessions.add(sessionId);
       lockedSessionIds.add(sessionId);
     }
+    let resolveStartup;
+    const startupDone = new Promise((resolve) => { resolveStartup = resolve; });
+    const startupEntry = {
+      taskId,
+      getDedicated: () => dedicated,
+      getSessionId: () => session?.sessionId || sessionId || null,
+      done: startupDone,
+      resolveDone: resolveStartup,
+    };
+    this.startingTasks.set(taskId, startupEntry);
+    const clearStartup = () => {
+      if (this.startingTasks.get(taskId) === startupEntry) this.startingTasks.delete(taskId);
+      resolveStartup();
+    };
     try {
       // 每轮在冷启动前核对原件和实际执行目录中的副本，仅锁定执行目录。
       resolvedContextFiles = resolveContextFiles({
@@ -752,6 +781,7 @@ export class DeepSeekOrchestrator {
         this.locks.updateLockMeta(taskId, { childPid });
         if (desktop) this.desktopLocks.updateLockMeta(taskId, { childPid });
         this.gate.updateSlotMeta(taskId, { childPid });
+        if (sessionId) this.sessionLocks.updateLockMeta(this.executor + '/' + sessionId, { childPid });
       };
       if (isolated) {
         dedicated = this.clientFactory({
@@ -799,6 +829,7 @@ export class DeepSeekOrchestrator {
         this.pendingSessions.add(session.sessionId);
         lockedSessionIds.add(session.sessionId);
       }
+      this.#syncSessionPid(session.sessionId, dedicated || client);
 
       if (activeWorktree) session.worktreeMeta = activeWorktree;
       if (session.activeTaskId) {
@@ -888,6 +919,7 @@ export class DeepSeekOrchestrator {
       session.activeTaskId = taskId;
       session.lastUsedAt = task.startedAt;
       this.tasks.set(taskId, task);
+      clearStartup();
 
       this.store.appendTaskEvent(taskId, {
         type: 'task_start', ...metadata, taskId, executor: this.executor,
@@ -945,6 +977,7 @@ export class DeepSeekOrchestrator {
       }
       throw error;
     } finally {
+      clearStartup();
       for (const sid of lockedSessionIds) {
         this.pendingSessions.delete(sid);
         if (!this.sessions.has(sid)) this.#releaseSession(sid);
@@ -956,6 +989,7 @@ export class DeepSeekOrchestrator {
       catch (err) { task.worktree.metadataError = err.message; }
     }
     // 异步发起 ACP session/prompt，独立维护完成与清理逻辑
+    let promptDispatched = false;
     Promise.resolve().then(async () => {
       try {
         if (isolated) {
@@ -975,6 +1009,7 @@ export class DeepSeekOrchestrator {
           if (JSON.stringify(current) !== JSON.stringify(resolvedContextFiles)) throw new Error('context_files 已发生变化，拒绝执行');
         }
         if (task.metadata.images && JSON.stringify(inspectImages(session.cwd, images)) !== JSON.stringify(task.metadata.images)) throw new Error('图片已发生变化');
+        promptDispatched = true;
         return await client.request('session/prompt', {
           sessionId: session.sessionId,
           prompt: [{ type: 'text', text: effectivePrompt }],
@@ -982,13 +1017,15 @@ export class DeepSeekOrchestrator {
         });
       } finally {
         if (dedicated) {
-          await this.#stopClient(dedicated, 4000, [task]);
+          const stopped = await this.#stopClient(dedicated, 4000, [task]);
           session.activeInProcess = false;
           session.dedicated = null;
+          if (stopped && !task.stopUnconfirmed) this.#releaseSession(session.sessionId);
         }
       }
     })
       .then((res) => {
+        if (res?.auditError) (task.finalizeErrors ??= []).push(`final_message_audit: ${res.auditError}`);
         const stopReason = res?.stopReason ?? null;
         const normal = ['completed', 'end_turn', 'stop'].includes(stopReason);
         if (codex && (effectiveSandbox === 'read-only' || normal)) {
@@ -1003,6 +1040,11 @@ export class DeepSeekOrchestrator {
       .catch((error) => {
         const isCrash = error?.code === 'ACP_PROCESS_EXITED';
         const finalStatus = isCrash ? 'crashed' : 'failed';
+        // 共享执行器已发出 prompt 后发生传输层异常且进程仍存活时，无法确认已停稳，必须保锁。
+        const isTransportError = ['EPIPE', 'ECONNRESET', 'ECONNABORTED', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_WRITE_AFTER_END', 'ACP_REQUEST_TIMEOUT'].includes(error?.code);
+        if (promptDispatched && !dedicated && isTransportError && error?.rpcCode === undefined && client?.isAlive()) {
+          this.#markTaskStopUnconfirmed(task, `传输异常且执行器仍存活：${error?.message || String(error)}`, client);
+        }
         this.#finishTask(task, {
           status: finalStatus,
           error: error?.message || String(error),
@@ -1425,6 +1467,26 @@ export class DeepSeekOrchestrator {
     return { task, donePromise: task.donePromise };
   }
 
+  #markTaskStopUnconfirmed(task, reason, client = null) {
+    const { taskId, sessionId } = task;
+    if (task.stopUnconfirmed) return;
+    task.stopUnconfirmed = true;
+    const message = 'stop_unconfirmed：' + reason;
+    (task.finalizeErrors ??= []).push(message);
+    this.warnings.set(taskId, { code: 'stop_unconfirmed', taskId, sessionId, message });
+    const rawPid = (client?.rpc || client)?.getChildPid?.();
+    const patch = { reason, ...(Number.isInteger(rawPid) && rawPid > 0 ? { childPid: rawPid } : {}) };
+    for (const manager of [this.locks, this.desktopLocks, this.gate, this.sessionLocks]) {
+      const key = manager === this.sessionLocks ? this.executor + '/' + sessionId : taskId;
+      try { manager.markStopUnconfirmed(key, patch); }
+      catch (err) {
+        task.finalizeErrors.push(err.message);
+        for (const lease of manager.held.values()) if (lease.taskId === key) lease.stopUnconfirmed = true;
+      }
+    }
+    this.#writeSnapshotSafe('stop_unconfirmed');
+  }
+
   async #stopClient(client, timeout, tasks) {
     let reason;
     try {
@@ -1433,22 +1495,8 @@ export class DeepSeekOrchestrator {
       reason = result.reason || '未确认子进程退出';
     } catch (err) { reason = err.message; }
     for (const task of tasks) {
-      const { taskId, sessionId } = task;
-      if (task.stopUnconfirmed) continue;
-      task.stopUnconfirmed = true;
-      const message = 'stop_unconfirmed：' + reason;
-      (task.finalizeErrors ??= []).push(message);
-      this.warnings.set(taskId, { code: 'stop_unconfirmed', taskId, sessionId, message });
-      for (const manager of [this.locks, this.desktopLocks, this.gate, this.sessionLocks]) {
-        const key = manager === this.sessionLocks ? this.executor + '/' + sessionId : taskId;
-        try { manager.markStopUnconfirmed(key, { reason }); }
-        catch (err) {
-          task.finalizeErrors.push(err.message);
-          for (const lease of manager.held.values()) if (lease.taskId === key) lease.stopUnconfirmed = true;
-        }
-      }
+      this.#markTaskStopUnconfirmed(task, reason, client);
     }
-    this.#writeSnapshotSafe('stop_unconfirmed');
     return false;
   }
 
@@ -1470,6 +1518,18 @@ export class DeepSeekOrchestrator {
     }
     if (this.evictPromise) {
       await this.evictPromise.catch(() => {});
+    }
+
+    // 先中止并等待尚在启动阶段（未进入 this.tasks）的任务完成回滚
+    const startups = [...this.startingTasks.values()];
+    if (startups.length > 0) {
+      for (const entry of startups) {
+        const dedicated = entry.getDedicated();
+        if (dedicated) {
+          await this.#stopClient(dedicated, 1500, [{ taskId: entry.taskId, sessionId: entry.getSessionId() }]);
+        }
+      }
+      await Promise.allSettled(startups.map((entry) => entry.done));
     }
 
     const running = [...this.tasks.values()].filter(t => t.status === 'running');
@@ -1682,16 +1742,18 @@ export class DeepSeekOrchestrator {
     for (const session of this.sessions.values()) {
       if (session.dedicated || (exitedClient && session.client && session.client !== exitedClient)) continue;
       session.activeInProcess = false;
-      if (session.activeTaskId) {
-        const task = this.tasks.get(session.activeTaskId);
-        if (task && task.status === 'running') {
-          this.#finishTask(task, {
-            status: task.cancelReason === 'timeout' ? 'timed_out' : expected ? 'cancelled' : 'crashed',
-            error: `${this.executor} 执行进程退出（code=${code}, signal=${signal}）${
-              stderr?.length ? `：${stderr.slice(-5).join(' | ')}` : ''
-            }`,
-          });
-        }
+      const activeTask = session.activeTaskId ? this.tasks.get(session.activeTaskId) : null;
+      if (activeTask && activeTask.status === 'running') {
+        this.#finishTask(activeTask, {
+          status: activeTask.cancelReason === 'timeout' ? 'timed_out' : expected ? 'cancelled' : 'crashed',
+          error: `${this.executor} 执行进程退出（code=${code}, signal=${signal}）${
+            stderr?.length ? `：${stderr.slice(-5).join(' | ')}` : ''
+          }`,
+        });
+      }
+      // 客户端已确认退出时释放会话所有权租约（保留历史记录供展示，stop_unconfirmed 除外）。
+      if (!activeTask?.stopUnconfirmed) {
+        try { this.#releaseSession(session.sessionId); } catch { /* 留待 shutdown 或后续清理 */ }
       }
     }
     this.#writeSnapshotSafe('client_exit');
