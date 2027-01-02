@@ -13,12 +13,14 @@
    - `access: "read"` acquires a cross-process shared read lock and prepends an advisory read-only prompt instruction. It is **not** an OS-level read-only sandbox. Use Codex with `sandbox: "read-only"` when strict sandbox enforcement is required.
    - OpenCode inherits your local OpenCode configuration and tool permission rules; only interactive `session/request_permission` callbacks (when triggered by local `ask` rules) are denied by default because the MCP server runs unattended. Legacy DSH `access: "read"` tasks likewise prepend the advisory read-only prompt and deny extra permission requests even under `DSH_PERMISSION_MODE=danger-full-access`.
 
-3. **Desktop Automation (`desktop: true`)**
-   - Launches an isolated process holding a global desktop lock (`locks/desktop/`). Only dispatch trusted, authorized UI actions. Never ask agents to bypass CAPTCHAs, 2FA, or authorization prompts.
+3. **Desktop Automation (`desktop: true`) and Host Leases (`orch_lease`)**
+   - `desktop: true` launches an isolated process holding a global desktop lock (`locks/desktop/`). Only dispatch trusted, authorized UI actions. Never ask agents to bypass CAPTCHAs, 2FA, or authorization prompts.
+   - `orch_lease` provides **cooperative** workspace and desktop leases sharing the same lock directories as Codex and OpenCode tasks. It does not forcibly block external editors or host tools that skip calling `orch_lease`.
 
-4. **Proxies and Credentials**
+4. **Proxies, Credentials, and OpenCode Isolation**
    - `scripts/install-plugin.mjs` does **not** automatically inherit or persist `HTTP_PROXY` / `HTTPS_PROXY` from your environment and rejects proxy URLs containing embedded credentials (`username:password@`) or query/fragment components (`?` / `#`).
    - `scripts/doctor.mjs` redacts proxy credentials from its output.
+   - `src/opencode-isolation.mjs` synchronizes OpenCode SQLite credentials strictly in memory via the CLI standalone export/import commands under a short cross-process SQLite gate (`init.sqlite`), zeroing exported buffers afterward and omitting raw credential/error output.
 
 5. **Handoff Summaries and Logs**
    - `handoff_from` reads only bounded fields from terminal Codex task results and applies regex-based redaction for common credential patterns. This reduces accidental exposure but cannot guarantee detection of every secret format. Do not pass tasks containing sensitive personal data as handoff sources.

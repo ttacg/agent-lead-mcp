@@ -1,15 +1,17 @@
 # State Contract (`schemaVersion: 1`)
 
-The state root directory is resolved from `AGENT_LEAD_STATE_DIR` (fallback: `GEMINI_DSH_STATE_DIR`, default: `<repo-root>/.state`). The root directory holds ACP executor (`opencode` or optional `dsh`) state, while `codex/` holds Codex state. Both share `locks/`, `locks/desktop/`, and `worktrees/` under the state root. Codex thread bindings are stored in `codex/threads/`.
+The state root directory is resolved from `AGENT_LEAD_STATE_DIR` (fallback: `GEMINI_DSH_STATE_DIR`, default: `<repo-root>/.state`). The root directory holds ACP executor (`opencode` or optional `dsh`) state, while `codex/` holds Codex state (`codex/threads/` for thread bindings, `codex/logs/<instanceId>/` for per-instance logs). Both share `locks/` (plus `locks/desktop/`, `locks/slots/`, `locks/sessions/`, and `locks/git-repo/`), `worktrees/`, and per-instance temp dirs (`tmp/<instanceId>/`). OpenCode isolation keeps its cross-process cold-start gate at `opencode/init.sqlite`.
 
 Snapshots, authoritative results, worktree metadata, and CLI management JSON outputs carry `schemaVersion: 1` (legacy records without the field remain readable). Timestamps are UTC ISO 8601. MCP tool parameters use `snake_case`; persisted JSON fields use `camelCase`.
 
 ## Task Lifecycle & Observation
 
-- `orchestrator-state.json` and `instances/<pid>.json` expose all active (`running`) tasks plus the most recent 30 terminal tasks (so long-running tasks are never evicted from cross-process observation/cancellation by short tasks). Once a terminal result is persisted to `.result.json`, older terminal entries are pruned from in-memory maps while remaining readable via `waitTask`. If any lock file is corrupt, `lockErrors` indicates the list may be incomplete and contention checks fail conservatively.
+- `instances/<instanceId>.json` (carrying `pid`, `instanceId`, and `startedAt`; legacy `<pid>.json` remains readable) is the authoritative per-process snapshot exposing all active (`running`) tasks plus the most recent 30 terminal tasks (so long-running tasks are never evicted from cross-process observation/cancellation by short tasks). Root `orchestrator-state.json` is written on a best-effort basis and transient contention warnings never abort task startup. Once a terminal result is persisted to `.result.json`, older terminal entries are pruned from in-memory maps while remaining readable via `waitTask`. If any lock file is corrupt, `lockErrors` indicates the list may be incomplete and contention checks fail conservatively.
 - In `orch_tasks_wait`, per-task lookup errors (`status: "error"`) are tracked separately (`errorCount` when non-zero) and are not counted in `completedCount`; in `mode: "any"`, an error entry does not interrupt waiting while valid tasks are still running.
 - `tasks/<taskId>.jsonl` records append-only events; `tasks/<taskId>.result.json` stores the authoritative terminal result. Views shallow-merge `task_start`, snapshot entry, `task_end`, and result in that order while preserving top-level `taskId`, `executor`, `sessionId`, and nested `worktree`.
-- Primary statuses: `running`, `completed`, `failed`, `cancelled`, `timed_out`, `crashed`.
+- Primary statuses: `running`, `completed`, `failed`, `cancelled`, `timed_out`, `crashed`, `unknown_stop` (returned when an executor emits an unrecognized or missing `stopReason`).
+- Lock and concurrency slot records may include `executor`, `childPid`, `promptPreview`, `label`, `ownerStartedAt`, `stopUnconfirmed`, `stopUnconfirmedReason`, and `stopUnconfirmedAt`. A lease is never auto-reclaimed while either `pid` or `childPid` is alive, and `stopUnconfirmed: true` retains the lock until manually verified/cleaned.
+- `orch_status` returns active `concurrencySlots` alongside `activeLocks` and `desktopLocks`. Cooperative host leases acquired via `orch_lease` share `locks/` and `locks/desktop/` with executor tasks (`executor: "orch"`).
 - External cancellation writes `cancel/<taskId>.req.json`. `cancellation.state` transitions through `requested` (request written), `acknowledged` (ACP cancel notification sent or Codex interrupt accepted), and `completed` (terminal state reached).
 - `steer_acknowledged` events record `taskId`, `sessionId`, and `turnId` without storing the instruction body. If persistence fails after native acceptance, `auditError` is returned so callers do not retry blindly.
 - When a cross-process wait finds no `.result.json` and no active snapshot, it inspects up to the last 64 KiB of `tasks/<taskId>.jsonl` for a matching `task_end`. Such receipts carry `resultMissing: true` and are excluded from `handoff_from` sources.
@@ -32,6 +34,7 @@ Isolation tasks accept optional `title`, `ttl_days` (default `7`, `0` disables e
 `worktrees/<worktreeId>.meta.json` lives independently of the task snapshot window. `worktreeId` and `taskId` always identify the creating task; `lastTaskId`, `lastTaskStatus`, and `lastUsedAt` update on reuse; `expiresAt` is computed from `lastUsedAt`. `lastInspection` stores the latest inspection without refreshing `lastUsedAt`.
 
 ```bash
+node src/ctl.mjs status --all
 node src/ctl.mjs worktree list
 node src/ctl.mjs worktree list --cwd "/path/to/repo"
 node src/ctl.mjs worktree list --inspect --json
@@ -41,6 +44,8 @@ node src/ctl.mjs worktree cleanup task-xxx
 node src/ctl.mjs --codex cancel task-xxx --json
 node src/ctl.mjs --opencode status
 ```
+
+`status --all` summarizes all active executors, running tasks, locks, `stopUnconfirmed` guards, and concurrency slots in one view. When more than one matching `running` task exists, `cancel` refuses to proceed without an explicit `taskId` and lists the candidates to avoid cancelling another window's task.
 
 Management commands with `--json` emit a single-line JSON object. `list` returns `worktrees`, batch cleanup returns `results`, and single cleanup returns `result`. Errors or rejected single cleanups exit `1`; batch cleanups exit `0` so callers inspect per-item `worktreeRemoved`, `protectionReasons`, and `error`.
 

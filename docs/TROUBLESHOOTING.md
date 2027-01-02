@@ -27,10 +27,15 @@ npm run doctor -- --json
 - Background tasks belong to the spawning MCP process. Exiting the host session cancels in-flight tasks. Keep the host alive until terminal status is reached.
 - `resultMissing: true` means the terminal status was recovered from the JSONL log tail without an authoritative `.result.json`. Inspect `logPath`, check `git diff`, and run tests before retrying a write task.
 
-## 3. Worktree & Lock Issues
+## 3. Worktree, Lock & Multi-Window Issues
 
 - **Hard-link preflight failure**: `atomic-json.mjs` uses `fs.linkSync` for exclusive lock/metadata publication. Move `AGENT_LEAD_STATE_DIR` to a local filesystem that supports hard links (avoid restricted network shares or synced folders).
-- **`WORKSPACE_BUSY` / `DESKTOP_BUSY`**: Call `orch_status` or `node src/ctl.mjs --codex status` to inspect active locks. If a process crashed, dead PID leases are reclaimed automatically on the next acquire.
+- **`WORKSPACE_BUSY` / `DESKTOP_BUSY`**: Call `orch_status` or `node src/ctl.mjs status --all` to inspect active locks (messages now include holder executor, label/prompt preview, `cwd`, `pid`, and `childPid`). Pass `wait_for_lock_seconds` (0–120s) to wait with jittered backoff, or `wait_seconds` on `orch_lease`.
+- **`CONCURRENCY_LIMIT_REACHED`**: Active tasks across all windows reached `AGENT_LEAD_MAX_CONCURRENT_TASKS` (default `6`), `AGENT_LEAD_MAX_CODEX_TASKS` (`3`), or `AGENT_LEAD_MAX_OPENCODE_TASKS` (`4`). Check `orch_status.concurrencySlots`, pass `wait_for_lock_seconds`, or tune limits consistently across windows (`0` disables a limit).
+- **`SESSION_BUSY`**: A session is currently owned by another window or an in-flight turn. Wait for that turn to finish, close it in the owning window, or start a fresh session instead of passing `reuse_latest: true`.
+- **`stop_unconfirmed` retained lock**: The executor child process did not confirm exit after timeout/kill, so the lock and slot were intentionally retained to prevent overlapping writes or desktop interference. Inspect the reported `pid` / `childPid` before manually terminating any stuck process or clearing the lease.
+- **`unknown_stop` terminal status**: The executor returned a missing or unrecognized `stopReason` and was not silently marked `completed`. Inspect the retained head+tail failure output and `logPath` before retrying.
+- **Ambiguous `ctl cancel` rejected**: When multiple tasks are running across windows, `node src/ctl.mjs cancel` requires an explicit `task-id`. Run `node src/ctl.mjs status --all` first to identify the right target.
 - **Dirty worktree protected from cleanup**: Use `orch_worktree(action="list", inspect=true)` or `node src/ctl.mjs worktree list --inspect --json` to view `protectionReasons`.
 - **Windows `Permission denied` during immediate worktree cleanup**: A long-lived agent process (such as Codex App Server) may still hold a directory handle to a recently finished worktree on Windows. Close the session first (`codex_session(action="close", session_id=...)`) or wait until the background runtime releases handles before running `orch_worktree(action="cleanup", ...)`.
 

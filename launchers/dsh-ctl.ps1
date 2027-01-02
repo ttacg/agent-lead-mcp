@@ -3,6 +3,7 @@
   随时查看 agent-lead-mcp 编排器进度、实时监控或紧急停止在途任务。
 
 .EXAMPLE
+  .\launchers\dsh-ctl.ps1 status -All
   .\launchers\dsh-ctl.ps1 status -Codex
   .\launchers\dsh-ctl.ps1 status -OpenCode
   .\launchers\dsh-ctl.ps1 watch -Codex
@@ -17,6 +18,7 @@ param(
   [Parameter(Position = 1)]
   [string]$TaskId = '',
 
+  [switch]$All,
   [switch]$Codex,
   [switch]$OpenCode,
   [switch]$Dsh
@@ -30,9 +32,12 @@ if ($Codex) { $workerArgs += '--codex' }
 elseif ($OpenCode) { $workerArgs += '--opencode' }
 elseif ($Dsh) { $workerArgs += '--dsh' }
 
+$extraArgs = @()
+if ($All -and $Action -eq 'status') { $extraArgs += '--all' }
+
 if ($TaskId) {
-  & node $ctl @workerArgs $Action $TaskId
+  & node $ctl @workerArgs $Action $TaskId @extraArgs
 } else {
-  & node $ctl @workerArgs $Action
+  & node $ctl @workerArgs $Action @extraArgs
 }
 exit $LASTEXITCODE

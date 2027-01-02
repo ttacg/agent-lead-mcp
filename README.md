@@ -22,11 +22,12 @@ Most agent wrappers just spawn a CLI and dump raw stdout back into your context 
 | Capability | Typical CLI Wrapper | `agent-lead-mcp` |
 |---|---|---|
 | Dependencies & Auth | Extra SDKs & API keys | **Zero npm deps**, reuses local CLI logins |
-| Concurrent Safety | Tasks overwrite each other | **`node:sqlite` cross-process read/write locks** (parent/child overlap aware + stale PID cleanup) |
-| Parallel Writes | Manual branching | **Automatic Git worktree isolation** with clean-base checks, SHA-256 `context_files`, and safe TTL cleanup |
+| Concurrent Safety | Tasks overwrite each other | **`node:sqlite` WAL cross-process read/write locks + global concurrency slots + `orch_lease` host leases** (parent/child overlap aware, cross-process session ownership, `childPid` liveness retention & `stop_unconfirmed` guard) |
+| Parallel Writes | Manual branching | **Async Git worktree isolation** (repo-level `.git` admin lock, clean-base checks, pre-send SHA-256 `context_files` re-verification & safe TTL cleanup) |
 | Long Tasks & Timeouts | Blocks until MCP timeout | **Background execution + cursor-based incremental `orch_tasks_wait`** (`unchanged: true` when idle) |
-| Context Hygiene | Dumps raw diffs & thoughts | Separates `commentary` vs `final_answer`, strips huge diffs to `editedFiles`, caps previews |
+| Context Hygiene | Dumps raw diffs & thoughts | Separates `commentary` vs `final_answer`, strips huge diffs to `editedFiles`, caps previews (head+tail for failures) |
 | Desktop Automation | Uncoordinated UI clicks | Isolated process + global `locks/desktop/` mutual exclusion |
+| Desktop Inbox Hygiene | Background runs clutter desktop history | Codex defaults to `ephemeral: true` + per-instance `--log-dir`; OpenCode isolates `XDG_DATA_HOME` / `XDG_STATE_HOME` |
 | Diagnostics | Guesswork | Offline self-check **`npm run doctor`** (temp write/hard-link probe, cleaned up) with credential redaction |
 
 ---
@@ -72,10 +73,10 @@ All tests in `npm test` run completely offline against mock stdio servers—no A
 ### 2A. Install as a Google Antigravity Plugin
 
 ```bash
-# Default (Codex 6 tools)
+# Default (Codex 7 tools, including orch_lease)
 node scripts/install-plugin.mjs
 
-# Enable OpenCode ACP alongside Codex (9 tools)
+# Enable OpenCode ACP alongside Codex (10 tools)
 node scripts/install-plugin.mjs --acp opencode
 
 # Preview without writing files
@@ -228,15 +229,16 @@ orch_worktree({ "action": "cleanup", "task_id": "task-ui", "delete_branch": true
 
 | Tool | Purpose |
 |---|---|
-| `codex_task_run` | Create (`cwd`) or resume (`session_id`) a Codex task. Supports `sandbox`, `isolation: "worktree"`, `context_files`, `images`, `handoff_from`, `writable_roots`, `network_access`, `desktop`, and `subagents`. |
+| `codex_task_run` | Create (`cwd`) or resume (`session_id`) a Codex task. Supports `sandbox`, `isolation: "worktree"`, `wait_for_lock_seconds`, `context_files`, `images`, `handoff_from`, `writable_roots`, `network_access`, `desktop`, and `subagents`. |
 | `codex_task_control` | `action: "steer"` (send follow-up instruction to a running turn) or `"cancel"`. |
 | `codex_session` | `action`: `open`, `list`, `close`, `models`, or `capabilities`. |
-| `opencode_task_run` | *(When `AGENT_LEAD_ACP=opencode`)* Run/resume OpenCode ACP tasks. Supports `access: "read" \| "write"`, `isolation: "worktree"`, and `context_files`. |
+| `opencode_task_run` | *(When `AGENT_LEAD_ACP=opencode`)* Run/resume OpenCode ACP tasks. Supports `access: "read" \| "write"`, `isolation: "worktree"`, `wait_for_lock_seconds`, and `context_files`. |
 | `opencode_task_control` | *(When `AGENT_LEAD_ACP=opencode`)* Cancel a running OpenCode task. |
 | `opencode_session` | *(When `AGENT_LEAD_ACP=opencode`)* `open`, `list`, or `close` OpenCode sessions. |
-| `orch_tasks_wait` | Wait for one or more tasks (`mode: "any" \| "all"`, `wait_seconds: 0–120`) using per-task incremental `cursor`s. |
-| `orch_status` | Non-cold-start status snapshot of sessions, tasks, workspace/desktop locks, and worktrees that filters out stale locks and prunes excess historical instance snapshots. Stale lock files are removed on the next lock acquisition. |
-| `orch_worktree` | `list` (with optional `inspect: true`), `cleanup` (`task_id`, optional `dry_run`, `force`, `delete_branch`), or `cleanup_expired`. |
+| `orch_lease` | Cooperative host lease: `action: "acquire" \| "release" \| "list"`, `scope: "workspace" \| "desktop"` (optional `label`, `wait_seconds`), sharing the same cross-process locks as Codex and OpenCode tasks. |
+| `orch_tasks_wait` | Wait for one or more tasks (`mode: "any" \| "all"`, `wait_seconds: 0–120`) using per-task incremental `cursor`s and short-TTL snapshot caching. |
+| `orch_status` | Non-cold-start status snapshot of sessions, tasks, workspace/desktop locks, `stop_unconfirmed` locks, `concurrencySlots`, and worktrees. Stale lock files are removed on the next lock acquisition. |
+| `orch_worktree` | `list` (pre-filters `cwd` before optional `inspect: true`), `cleanup` (`task_id`, optional `dry_run`, `force`, `delete_branch`), or `cleanup_expired` (runs asynchronously without blocking the event loop). |
 
 *(Optional legacy compatibility: set `AGENT_LEAD_ACP=dsh` or `GEMINI_LEAD_ENABLE_DSH=1` to expose `dsh_*` tools instead of `opencode_*`.)*
 
@@ -272,8 +274,14 @@ All new variables use the `AGENT_LEAD_*` prefix while keeping full backward comp
 | `AGENT_LEAD_OPENCODE_EFFORT` | `GEMINI_OPENCODE_DEFAULT_EFFORT` | *(native)* | Optional default OpenCode reasoning effort |
 | `AGENT_LEAD_SANDBOX_PROXY` | `GEMINI_SANDBOX_PROXY` | *(empty)* | Windows loopback HTTP(S) proxy marker to clear inside offline Codex sandbox commands |
 | `AGENT_LEAD_CODEX_EPHEMERAL` | `GEMINI_CODEX_EPHEMERAL` | `1` | Use native ephemeral Codex threads (`ephemeral: true`) by default to keep the desktop inbox clean and avoid rollout growth; exempt from the 30-min idle TTL (generous cap of 32 while the process stays alive); set `0` for cross-restart `thread/resume` |
-| `AGENT_LEAD_CODEX_LOG_DIR` | `GEMINI_CODEX_LOG_DIR` | `<stateDir>/codex/logs` | Redirect Codex App Server `logs_2.sqlite` into the state directory (auto-probed before launch and omitted on older Codex CLIs); set `0`/`off`/`none` to use the default location |
-| `AGENT_LEAD_OPENCODE_ISOLATE_DATA` | `GEMINI_OPENCODE_ISOLATE_DATA` | `1` | Isolate OpenCode `XDG_DATA_HOME` and `XDG_STATE_HOME`. Config and static cache stay shared. Missing or changed active SQLite credentials sync via standalone CLI export/import in memory (v2.6+). Legacy `auth.json` is also supported. |
+| `AGENT_LEAD_CODEX_LOG_DIR` | `GEMINI_CODEX_LOG_DIR` | `<stateDir>/codex/logs/<instanceId>` | Redirect Codex App Server logs into a per-instance subdirectory under stateDir (auto-probed before launch and omitted on older Codex CLIs); set `0`/`off`/`none` to use the default location |
+| `AGENT_LEAD_CODEX_LOG_RETENTION_DAYS` | — | `7` | Automatically prune expired Codex instance log subdirectories older than this many days (`0` disables auto-pruning) |
+| `AGENT_LEAD_MAX_CONCURRENT_TASKS` | — | `6` | Cross-process global concurrent task limit (`0` disables limit) |
+| `AGENT_LEAD_MAX_CODEX_TASKS` | — | `3` | Cross-process concurrent Codex task limit (`0` disables limit) |
+| `AGENT_LEAD_MAX_OPENCODE_TASKS` | — | `4` | Cross-process concurrent OpenCode task limit (`0` disables limit) |
+| `AGENT_LEAD_MAX_IDLE_SESSIONS` | — | `8` | Maximum idle durable sessions retained per instance (`0` closes immediately after tasks complete) |
+| `AGENT_LEAD_SESSION_IDLE_TTL_MS` | — | `1800000` | Idle durable session eviction TTL in milliseconds (default 30 min; `0` disables TTL eviction) |
+| `AGENT_LEAD_OPENCODE_ISOLATE_DATA` | `GEMINI_OPENCODE_ISOLATE_DATA` | `1` | Isolate OpenCode `XDG_DATA_HOME` and `XDG_STATE_HOME` while sharing config and static cache. Initialization and credential sync are serialized by a cross-process `init.sqlite` gate; active SQLite credentials sync via standalone CLI export/import in memory (v2.6+). Legacy `auth.json` is also supported. |
 | `AGENT_LEAD_OPENCODE_DATA_DIR` | `GEMINI_OPENCODE_DATA_DIR` | `<stateDir>/opencode` | Custom root directory for isolated OpenCode data and state |
 | `AGENT_LEAD_WORKTREE_GC` | `GEMINI_LEAD_WORKTREE_GC` | disabled | Set to `1` to enable hourly automatic cleanup of eligible expired worktrees |
 | `DSH_PERMISSION_MODE` | — | `workspace-write` | Optional legacy DSH permission mode (`workspace-write` or `danger-full-access`) |
@@ -283,9 +291,12 @@ All new variables use the `AGENT_LEAD_*` prefix while keeping full backward comp
 ## CLI Monitoring & Worktree Management
 
 ```bash
+# Unified multi-window overview across all executors, locks, stop_unconfirmed guards, and slots
+node src/ctl.mjs status --all
 node src/ctl.mjs --codex status
 node src/ctl.mjs --opencode status
 node src/ctl.mjs --codex watch <task-id>
+# When multiple running tasks exist, cancel requires an explicit task-id
 node src/ctl.mjs --codex cancel <task-id> --json
 node src/ctl.mjs worktree list --inspect --json
 node src/ctl.mjs worktree cleanup --expired --dry-run --json

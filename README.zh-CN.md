@@ -22,8 +22,8 @@
 | 能力 | 普通 CLI / MCP 包装器 | `agent-lead-mcp` |
 |---|---|---|
 | 依赖与鉴权 | 第三方 SDK + 额外 API Key | **零 npm 依赖**，复用本机现有 CLI 登录态 |
-| 并发安全性 | 多任务互相覆盖工作区 | **`node:sqlite` 跨进程读写互斥锁**（支持父子目录重叠检测与僵尸 PID 自动回收） |
-| 同仓并发写 | 手动建分支、易污染工作树 | **自动 Git Worktree 隔离**（干净基线门禁、`context_files` SHA-256 校验与到期安全回收） |
+| 并发安全性 | 多任务互相覆盖工作区 | **`node:sqlite` WAL 跨进程读写锁 + 并发槽位 + `orch_lease` 宿主租约**（父子目录重叠检测、跨进程会话独占、`childPid` 保锁与 `stop_unconfirmed` 保护） |
+| 同仓并发写 | 手动建分支、易污染工作树 | **自动异步 Git Worktree 隔离**（主仓 `.git` 短锁、干净基线门禁、`context_files` 发送前二次 SHA-256 校验与到期安全回收） |
 | 长任务与超时 | 阻塞等待直到客户端超时 | **后台异步执行 + 游标式增量等待 `orch_tasks_wait`**（无变化时返回 `unchanged: true`） |
 | 上下文瘦身 | 原样倾倒大段 diff 与日志 | 分离 `commentary` / `final_answer`，剥离大 diff 仅保留 `editedFiles`，限制预览体积 |
 | 桌面自动化 | 多个任务同时抢鼠标键盘 | 专属隔离进程 + 全局 `locks/desktop/` 互斥锁 |
@@ -73,10 +73,10 @@ npm test
 ### 2A. 安装为 Google Antigravity 插件
 
 ```bash
-# 默认模式（Codex 6 个工具）
+# 默认模式（Codex 7 个工具，含 orch_lease）
 node scripts/install-plugin.mjs
 
-# 同时启用 OpenCode ACP（9 个工具）
+# 同时启用 OpenCode ACP（10 个工具）
 node scripts/install-plugin.mjs --acp opencode
 
 # 预检而不写入文件
@@ -229,15 +229,16 @@ orch_worktree({ "action": "cleanup", "task_id": "task-ui", "delete_branch": true
 
 | 工具 | 说明 |
 |---|---|
-| `codex_task_run` | 新建（`cwd`）或续接（`session_id`）Codex 任务。支持 `sandbox`、`isolation: "worktree"`、`context_files`、`images`、`handoff_from`、`writable_roots`、`network_access`、`desktop`、`subagents`。 |
+| `codex_task_run` | 新建（`cwd`）或续接（`session_id`）Codex 任务。支持 `sandbox`、`isolation: "worktree"`、`wait_for_lock_seconds`、`context_files`、`images`、`handoff_from`、`writable_roots`、`network_access`、`desktop`、`subagents`。 |
 | `codex_task_control` | `action: "steer"`（向运行中任务追加指令）或 `"cancel"`（请求取消）。 |
 | `codex_session` | `action` 支持 `open`、`list`、`close`、`models`、`capabilities`。 |
-| `opencode_task_run` | *（启用 `AGENT_LEAD_ACP=opencode` 时）* 执行或续接 OpenCode ACP 任务，支持 `access: "read" \| "write"`、`isolation: "worktree"`、`context_files`。 |
+| `opencode_task_run` | *（启用 `AGENT_LEAD_ACP=opencode` 时）* 执行或续接 OpenCode ACP 任务，支持 `access: "read" \| "write"`、`isolation: "worktree"`、`wait_for_lock_seconds`、`context_files`。 |
 | `opencode_task_control` | *（启用 `AGENT_LEAD_ACP=opencode` 时）* 取消运行中的 OpenCode 任务。 |
 | `opencode_session` | *（启用 `AGENT_LEAD_ACP=opencode` 时）* `open`、`list`、`close`。 |
-| `orch_tasks_wait` | 并发等待一个或多个任务（`mode: "any" \| "all"`，`wait_seconds: 0–120`），按任务返回独立游标 `cursor`。 |
-| `orch_status` | 非冷启动状态快照：查看会话、任务、工作区锁、桌面锁与工作树概览（过滤失效锁并回收超限历史实例快照）。失效锁文件会在下次获取锁时自动清理。 |
-| `orch_worktree` | `list`（可选 `inspect: true`）、`cleanup`（`task_id`，可选 `dry_run`、`force`、`delete_branch`）、`cleanup_expired`。 |
+| `orch_lease` | 宿主本体协作租约：`action: "acquire" \| "release" \| "list"`，`scope: "workspace" \| "desktop"`（支持 `label`、`wait_seconds`），与 Codex/OpenCode 共享同一套跨进程锁。 |
+| `orch_tasks_wait` | 并发等待一个或多个任务（`mode: "any" \| "all"`，`wait_seconds: 0–120`），按任务返回独立游标 `cursor`（每轮复用短 TTL 快照缓存）。 |
+| `orch_status` | 非冷启动状态快照：查看会话、任务、工作区锁、桌面锁、`stop_unconfirmed` 异常保锁、`concurrencySlots` 并发槽位与工作树概览。失效锁文件会在下次获取锁时自动清理。 |
+| `orch_worktree` | `list`（先过滤 `cwd` 再按需 `inspect: true`）、`cleanup`（`task_id`，可选 `dry_run`、`force`、`delete_branch`）、`cleanup_expired`（异步执行不阻塞事件循环）。 |
 
 *（可选历史兼容：设置 `AGENT_LEAD_ACP=dsh` 或 `GEMINI_LEAD_ENABLE_DSH=1` 时启用 `dsh_*` 工具。）*
 
@@ -273,8 +274,14 @@ orch_worktree({ "action": "cleanup", "task_id": "task-ui", "delete_branch": true
 | `AGENT_LEAD_OPENCODE_EFFORT` | `GEMINI_OPENCODE_DEFAULT_EFFORT` | *（继承原生）* | 可选默认 OpenCode 推理强度 |
 | `AGENT_LEAD_SANDBOX_PROXY` | `GEMINI_SANDBOX_PROXY` | *（空）* | Windows 离线 Codex 沙箱命令需清空的回环 HTTP(S) 代理标记 |
 | `AGENT_LEAD_CODEX_EPHEMERAL` | `GEMINI_CODEX_EPHEMERAL` | `1` | 默认启用 Codex 原生无痕线程（`ephemeral: true`），避免桌面端未读刷屏与 C 盘 rollout 堆积；同进程存活期内豁免 30 分钟短 TTL 自动回收（宽松上限 32），设 `0` 恢复跨重启 `thread/resume` |
-| `AGENT_LEAD_CODEX_LOG_DIR` | `GEMINI_CODEX_LOG_DIR` | `<stateDir>/codex/logs` | 将 Codex App Server 的 `logs_2.sqlite` 导流到状态目录（启动前自动探测并在旧版 Codex CLI 上降级省略）；设为 `0`/`off`/`none` 恢复默认位置 |
-| `AGENT_LEAD_OPENCODE_ISOLATE_DATA` | `GEMINI_OPENCODE_ISOLATE_DATA` | `1` | 默认隔离 OpenCode 的 `XDG_DATA_HOME` 与 `XDG_STATE_HOME`，共享配置与静态缓存。SQLite 活跃凭据缺失或变化时，通过 v2.6+ CLI 的 standalone 导出和导入命令在内存中同步，兼容旧版 `auth.json`。 |
+| `AGENT_LEAD_CODEX_LOG_DIR` | `GEMINI_CODEX_LOG_DIR` | `<stateDir>/codex/logs/<instanceId>` | 按实例分子目录导流 Codex App Server 日志（启动前自动探测并在旧版 Codex CLI 上降级省略）；设为 `0`/`off`/`none` 恢复默认位置 |
+| `AGENT_LEAD_CODEX_LOG_RETENTION_DAYS` | — | `7` | 自动清理超过指定天数的旧 Codex 实例日志目录（设为 `0` 关闭自动清理） |
+| `AGENT_LEAD_MAX_CONCURRENT_TASKS` | — | `6` | 跨进程全机并发任务总上限（设为 `0` 不限） |
+| `AGENT_LEAD_MAX_CODEX_TASKS` | — | `3` | 跨进程 Codex 并发任务上限（设为 `0` 不限） |
+| `AGENT_LEAD_MAX_OPENCODE_TASKS` | — | `4` | 跨进程 OpenCode 并发任务上限（设为 `0` 不限） |
+| `AGENT_LEAD_MAX_IDLE_SESSIONS` | — | `8` | 每实例保留的闲置持久会话数上限（`0` 表示任务结束后立即回收） |
+| `AGENT_LEAD_SESSION_IDLE_TTL_MS` | — | `1800000` | 闲置持久会话自动回收 TTL（毫秒，默认 30 分钟；`0` 关闭按时间回收） |
+| `AGENT_LEAD_OPENCODE_ISOLATE_DATA` | `GEMINI_OPENCODE_ISOLATE_DATA` | `1` | 默认隔离 OpenCode 的 `XDG_DATA_HOME` 与 `XDG_STATE_HOME`，共享配置与静态缓存。初始化与凭据同步受 `init.sqlite` 跨进程短锁保护，SQLite 活跃凭据通过 v2.6+ CLI 的 standalone 导出/导入在内存中同步，兼容旧版 `auth.json`。 |
 | `AGENT_LEAD_OPENCODE_DATA_DIR` | `GEMINI_OPENCODE_DATA_DIR` | `<stateDir>/opencode` | 自定义 OpenCode 隔离数据根目录 |
 | `AGENT_LEAD_WORKTREE_GC` | `GEMINI_LEAD_WORKTREE_GC` | 关闭 | 设为 `1` 后每小时最多一次自动清理可安全回收的过期工作树 |
 | `DSH_PERMISSION_MODE` | — | `workspace-write` | 可选 DSH 兼容模式权限预设（`workspace-write` 或 `danger-full-access`） |
@@ -284,9 +291,12 @@ orch_worktree({ "action": "cleanup", "task_id": "task-ui", "delete_branch": true
 ## CLI 监控与工作树管理
 
 ```bash
+# 一屏总览所有窗口的活跃执行器、运行中任务、锁、异常保锁与并发槽位
+node src/ctl.mjs status --all
 node src/ctl.mjs --codex status
 node src/ctl.mjs --opencode status
 node src/ctl.mjs --codex watch <task-id>
+# 存在多个运行中任务时，cancel 必须显式指定 task-id 以防跨窗口误杀
 node src/ctl.mjs --codex cancel <task-id> --json
 node src/ctl.mjs worktree list --inspect --json
 node src/ctl.mjs worktree cleanup --expired --dry-run --json
