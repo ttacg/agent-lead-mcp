@@ -28,3 +28,8 @@ description: Orchestrate Codex App Server and OpenCode (ACP) tasks with workspac
 - While running, use `codex_task_control(action="steer")` to send follow-up instructions or `cancel` to request interruption, then keep waiting until a terminal status is reached.
 - Inspect `full=true` or `logPath` when output is truncated or a task fails.
 - After reviewing diffs and obtaining authorization, inspect and clean isolated worktrees via `orch_worktree` (prefer `dry_run: true` first).
+
+## Multiple windows
+- For direct host edits, call `orch_lease(action="acquire", cwd=absolutePath, mode="write")`. Use `scope="desktop"` for UI actions. Use `list` to check holders and `release` with the same scope, workspace path and returned `lease_id` in the same window before delegating.
+- Task runs accept `wait_for_lock_seconds` for workspace, desktop and slot contention. Leases use `wait_seconds`. Both default to 0 and allow up to 120 seconds. A busy session belongs to its original window until closed.
+- Set identical limits in all windows sharing state. `AGENT_LEAD_MAX_CONCURRENT_TASKS` defaults to 6, `AGENT_LEAD_MAX_CODEX_TASKS` to 3 and `AGENT_LEAD_MAX_OPENCODE_TASKS` to 4. Zero disables that limit. Check `orch_status.concurrencySlots` or `ctl.mjs status --all`.

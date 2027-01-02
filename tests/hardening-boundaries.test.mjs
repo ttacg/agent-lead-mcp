@@ -241,25 +241,36 @@ test('4. reuse_latest 不会在拿锁前提前放宽已有 read-only 会话默�
 
     // B. 跨重启冷恢复磁盘 read-only 会话 + 写锁冲突 -> sandbox 仍保持 read-only
     const orch2 = startOrch();
+    await assert.rejects(orch2.openSession({ cwd: workDir, sessionId: opened.sessionId }), { code: 'SESSION_BUSY' });
+    await orch1.closeSession(opened.sessionId);
     await assert.rejects(
       () => orch2.runTask({ cwd: workDir, reuseLatest: true, sandbox: 'workspace-write', prompt: 'try write cold' }),
       { code: 'WORKSPACE_BUSY' },
     );
     assert.equal(persisted.get(opened.sessionId).sandbox, 'read-only');
-    assert.equal(orch2.sessions.get(opened.sessionId).sandbox, 'read-only');
+    assert.equal(orch2.sessions.has(opened.sessionId), false);
+    orch1.locks.release('task-blocker');
+    const restored = await orch2.openSession({ cwd: workDir, reuseLatest: true });
+    assert.equal(restored.sandbox, 'read-only');
 
-    // C. 显式 openSession(reuseLatest: true, sandbox: 'workspace-write') 保留修改配置语义
-    //    C1. 内存活跃会话分支：立即更新内存 sandbox
+    // C. 显式放宽先登记下一轮请求，只有成功执行后才改变默认沙箱。
+    // 内存复用和磁盘恢复都遵循同一规则。
     const modifiedMem = await orch2.openSession({ cwd: workDir, reuseLatest: true, sandbox: 'workspace-write' });
     assert.equal(modifiedMem.sessionId, opened.sessionId);
-    assert.equal(modifiedMem.sandbox, 'workspace-write');
-    assert.equal(orch2.sessions.get(opened.sessionId).sandbox, 'workspace-write');
-    //    C2. 磁盘冷恢复分支：立即透传并持久化放宽后的 sandbox
+    assert.equal(modifiedMem.pendingSandbox, 'workspace-write');
+    assert.equal(modifiedMem.sandbox, 'read-only');
+    assert.equal(orch2.sessions.get(opened.sessionId).sandbox, 'read-only');
+    await orch2.closeSession(opened.sessionId);
     const orch3 = startOrch();
     const modifiedDisk = await orch3.openSession({ cwd: workDir, reuseLatest: true, sandbox: 'workspace-write' });
     assert.equal(modifiedDisk.sessionId, opened.sessionId);
-    assert.equal(modifiedDisk.sandbox, 'workspace-write');
-    assert.equal(persisted.get(opened.sessionId).sandbox, 'workspace-write');
+    assert.equal(modifiedDisk.pendingSandbox, 'workspace-write');
+    assert.equal(modifiedDisk.sandbox, 'read-only');
+    assert.equal(persisted.get(opened.sessionId).sandbox, 'read-only');
+    const widened = await orch3.runTask({ sessionId: opened.sessionId, prompt: 'write' });
+    assert.equal(widened.lockMode, 'write');
+    assert.equal(widened.status, 'completed');
+    assert.equal(orch3.sessions.get(opened.sessionId).sandbox, 'workspace-write');
 
     // D. 无历史会话时 reuseLatest: true 仍按请求的 workspace-write 创建新会话
     const freshDir = path.join(root, 'fresh');

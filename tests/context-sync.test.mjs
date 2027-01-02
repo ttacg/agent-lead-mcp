@@ -54,7 +54,10 @@ function fixture(t, init = true) {
           async request(method, params) {
             calls.push(method);
             if (method === 'session/new') return { sessionId: 'session-' + calls.length };
-            if (method === 'session/prompt') prompts.push(params.prompt[0].text);
+            if (method === 'session/prompt') {
+              prompts.push(params.prompt[0].text);
+              return { stopReason: 'end_turn' };
+            }
             return {};
           },
         };
@@ -132,9 +135,9 @@ test('非法参数、越界、目录和缺件均在启动前拒绝', async (t) =
 /** 子项目按自身目录映射，巡检期间仍持有唯一的工作区锁。 */
 test('工作树子目录映射正确，巡检先于释放锁', async (t) => {
   const { orch, cwd, git, manager, file } = fixture(t);
-  const inspect = manager.inspect.bind(manager);
+  const inspect = manager.inspectAsync.bind(manager);
   let held;
-  manager.inspect = (meta) => {
+  manager.inspectAsync = (meta) => {
     held = orch.locks.listActiveLocks();
     return inspect(meta);
   };
@@ -258,7 +261,7 @@ test('清理拒绝管理根目录及不存在的越界路径', (t) => {
 test('回滚异常包含工作树路径、分支和原因', async (t) => {
   const { manager, cwd, file, orch } = fixture(t);
   fs.writeFileSync(file, '修改');
-  manager.cleanup = () => { throw new Error('测试回滚失败'); };
+  manager.cleanupAsync = () => { throw new Error('测试回滚失败'); };
   await assert.rejects(orch.runTask({ cwd, ...isolated, allowDirtyBase: true }), (error) => {
     const [meta] = manager.list();
     assert.equal(error.code, 'CONTEXT_FILE_VERSION_MISMATCH');
@@ -313,7 +316,9 @@ test('启动阶段配置、写日志、写快照和锁失败只关闭新会话',
     assert.deepEqual([...orch.sessions.keys()], [existing.sessionId]);
     assert.equal(orch.tasks.size + orch.locks.held.size + orch.desktopLocks.held.size, 0);
   }
-  assert.equal(calls.filter(x => x === 'session/close').length, 6);
+  // 工作区和桌面锁失败时不再创建会话。
+  assert.equal(calls.filter(x => x === 'session/new').length, 5);
+  assert.equal(calls.filter(x => x === 'session/close').length, 4);
   assert.equal(prompts.length, 0);
 });
 
@@ -436,7 +441,7 @@ test('真实 CLI 子进程验证共享工作树、到期清理、Codex 取消与
   client.request = (method,p) => method === 'session/prompt' ? new Promise(resolve => { finish=resolve; }) : request(method,p);
   client.notify = () => finish({stopReason:'interrupted'});
   const task = await codex.runTask({cwd,...isolated,title:'CLI test',waitSeconds:0});
-  cli(1,'--codex','cancel','--json');
+  assert.equal(cli(0,'--codex','cancel','--json').taskId, task.taskId);
   for (let i=0;i<2;i++) assert.equal(cli(0,'--codex','cancel',task.taskId,'--json').cancellation.state,'requested');
   const timer = setTimeout(() => {}, 8000);
   t.after(() => clearTimeout(timer));

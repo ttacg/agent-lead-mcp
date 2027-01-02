@@ -8,3 +8,8 @@
 - Use `wait_seconds: 0` for background tasks and poll incrementally via `orch_tasks_wait` using each task's returned `cursor`.
 - Respect repository boundaries, protect uncommitted user changes, and verify actual `git diff` and test results before declaring completion.
 - Report missing executors, auth failures, or permission denials transparently; do not silently switch accounts or fall back to unintended APIs.
+
+## Multiple windows
+- For direct host edits, call `orch_lease(action="acquire", cwd=absolutePath, mode="write")`. Use `scope="desktop"` for UI actions. Use `list` to check holders and `release` with the same scope, workspace path and returned `lease_id` in the same window before delegating.
+- Task runs accept `wait_for_lock_seconds` for workspace, desktop and slot contention. Leases use `wait_seconds`. Both default to 0 and allow up to 120 seconds. A busy session belongs to its original window until closed.
+- Set identical limits in all windows sharing state. `AGENT_LEAD_MAX_CONCURRENT_TASKS` defaults to 6, `AGENT_LEAD_MAX_CODEX_TASKS` to 3 and `AGENT_LEAD_MAX_OPENCODE_TASKS` to 4. Zero disables that limit. Check `orch_status.concurrencySlots` or `ctl.mjs status --all`.

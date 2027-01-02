@@ -17,7 +17,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveAcpMode, resolveStateDir } from './config.mjs';
 import { StateStore } from './state-store.mjs';
-import { WorkspaceLockManager } from './workspace-lock.mjs';
+import { ConcurrencyGate } from './concurrency-gate.mjs';
+import { WorkspaceLockManager, isProcessAlive } from './workspace-lock.mjs';
 import { WorktreeManager } from './worktree-manager.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -88,18 +89,59 @@ function manage() {
 }
 
 function cancel() {
-  if (rest.length || (json && !targetId)) throw new Error('Expected explicit taskId');
-  const readTask = taskId => store.readTaskRecord(taskId, belongsToExecutor);
-  const id = targetId || store.readSnapshot()?.tasks?.find((t) => belongsToExecutor(t) && t.status === 'running')?.taskId;
+  if (rest.length) throw new Error('Expected explicit taskId');
+  const tracks = explicitExecutor ? [store] : [store, new StateStore(path.join(stateDir, 'codex'))];
+  const matches = explicitExecutor ? belongsToExecutor : () => true;
+  const running = targetId ? [] : tracks.flatMap(track => (track.readSnapshot()?.tasks || [])
+    .filter(t => matches(t) && t.status === 'running'));
+
+  if (running.length > 1) {
+    output({ code: 'AMBIGUOUS_TASK', error: '多个任务正在运行，请指定 taskId', tasks: running.map(taskSummary) });
+    process.exitCode = 1;
+    return;
+  }
+  const id = targetId || running[0]?.taskId;
   if (!id) throw new Error('Task not found');
+  const selected = tracks.find(track => track.readTaskRecord(id, matches));
+  const readTask = taskId => selected?.readTaskRecord(taskId, matches);
   const taskBefore = readTask(id);
   if (!taskBefore) {
     throw new Error(`Task not found for executor ${executor}: ${id}`);
   }
-  const file = store.requestExternalCancel(id);
+  const file = selected.requestExternalCancel(id);
   const task = readTask(id) || taskBefore;
   const cancellation = task.cancellation || (file && task.status === 'running' ? { state: 'requested' } : null);
-  output({ taskId: id, executor, status: task.status, cancellation, file });
+  output({ taskId: id, executor: taskBefore.executor || executor, status: task.status, cancellation, file });
+}
+
+function taskSummary({ taskId, executor, cwd, baseCwd, promptPreview }) {
+  return { taskId, executor, cwd, project: baseCwd || cwd, promptPreview };
+}
+
+function printAll() {
+  const activeInstances = [], runningTasks = [];
+  for (const name of ['codex', detectedAcp]) {
+    const track = new StateStore(name === 'codex' ? path.join(stateDir, 'codex') : stateDir);
+    for (const file of fs.readdirSync(track.instancesDir).filter(f => f.endsWith('.json'))) {
+      try {
+        const { pid, instanceId, startedAt, executor: activeExecutor } = JSON.parse(fs.readFileSync(path.join(track.instancesDir, file), 'utf8'));
+        if (isProcessAlive(pid)) activeInstances.push({ executor: activeExecutor || name, pid, instanceId, startedAt });
+      } catch { /* 跳过已并发回收或不完整的快照 */ }
+    }
+    for (const task of track.readSnapshot()?.tasks || []) {
+      if (task.status === 'running') runningTasks.push({ ...taskSummary(task), executor: task.executor || name });
+    }
+  }
+  const activeLocks = locks.listActiveLocks();
+  const desktop = desktopLocks.listActiveLocks();
+  const concurrencySlots = new ConcurrencyGate(locks.lockDir).listActiveSlots();
+  const stop_unconfirmed = [...activeLocks, ...desktop, ...concurrencySlots].filter(l => l.stopUnconfirmed);
+  if (json) return output({ activeInstances, runningTasks, activeLocks, desktopLocks: desktop, concurrencySlots, stop_unconfirmed });
+  for (const [title, rows] of Object.entries({ activeInstances, runningTasks, activeLocks, desktopLocks: desktop, concurrencySlots, stop_unconfirmed })) {
+    console.log('[' + title + '] ' + rows.length);
+    for (const row of rows) console.log([row.executor, row.taskId || row.instanceId, row.pid, row.mode,
+      row.project || row.cwd, row.stopUnconfirmedReason || row.label || row.promptPreview].filter(Boolean).join(' | '));
+  }
 }
 
 function printStatus() {
@@ -211,7 +253,8 @@ if (action === 'worktree' || action === 'cancel') {
     process.exitCode = 1;
   }
 } else if (action === 'status') {
-  printStatus();
+  if (args.includes('--all')) printAll();
+  else printStatus();
 } else if (action === 'log') {
   if (!targetId) {
     console.error('请提供 taskId：node src/ctl.mjs log <taskId>');

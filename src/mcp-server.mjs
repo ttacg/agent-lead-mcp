@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { receipt } from './task-receipt.mjs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import readline from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -8,6 +9,7 @@ import { DshAcpClient } from './acp-client.mjs';
 import { DeepSeekOrchestrator } from './orchestrator.mjs';
 import { CodexClient } from './codex-client.mjs';
 import { prepareOpenCodeIsolationEnv } from './opencode-isolation.mjs';
+import { directoriesOverlap, canonicalizeDirectory } from './workspace-lock.mjs';
 import { WorktreeManager } from './worktree-manager.mjs';
 import {
   PACKAGE_VERSION,
@@ -59,6 +61,8 @@ function tool(name, description, properties, ...required) {
   return { name, description, inputSchema: object(properties, required) };
 }
 const wait_seconds = { type: 'number', description: '默认60，最多120，0立即返回' };
+const lockWait = { type: 'number', minimum: 0, maximum: 120, default: 0 };
+const leases = new Map();
 const item = {
   task_id: str, cursor: str,
   ...(enabled ? { executor: choice('codex', prefix) } : {}),
@@ -73,7 +77,7 @@ function executorTools(prefix) {
     tool(prefix + '_task_run', isCodex
       ? '绝对 cwd 新建或 session_id 续接。并发写用独立 worktree，桌面操作传 desktop。'
       : '绝对 cwd 新建或 session_id 续接。只读侦察可传 access="read"（共享读锁与提示约束，强制只读隔离用 Codex）。并发写用独立 worktree。', {
-      ...session, prompt: str, wait_seconds, timeout_seconds: { type: 'number' },
+      ...session, prompt: str, wait_seconds, wait_for_lock_seconds: lockWait, timeout_seconds: { type: 'number' },
       ...(prefix !== 'opencode' ? { desktop: bool } : {}),
       ...(isCodex ? {
         writable_roots: { type: 'array', items: str, maxItems: 8 }, network_access: bool,
@@ -101,6 +105,10 @@ const TOOLS = [
     tasks: { type: 'array', minItems: 1, items: object(item, ['task_id']) },
     mode: choice('any', 'all'), wait_seconds, full: bool,
   }, 'tasks'),
+  tool('orch_lease', '主控操作前 acquire，结束后 release。工作区需绝对 cwd，释放需 lease_id。list 查看占用。', {
+    action: choice('acquire', 'release', 'list'), scope: { ...choice('workspace', 'desktop'), default: 'workspace' },
+    cwd: str, mode: { ...choice('read', 'write'), default: 'write' }, lease_id: str, label: str, wait_seconds: lockWait,
+  }, 'action'),
   tool('orch_status', '查看会话、任务、共享锁及工作树。', { cwd: str }),
   tool('orch_worktree', 'list 可 inspect。cleanup 传 task_id，force 会丢弃本地文件。cleanup_expired 仅清理安全到期项。', {
     action: choice('list', 'cleanup', 'cleanup_expired'), cwd: str, inspect: bool, task_id: str,
@@ -138,14 +146,14 @@ async function waitMultipleTasks({ tasks, full, mode = 'any', waitSeconds = 60 }
   const getCodexSnap = () => {
     if (!codexSnapLoaded) {
       codexSnapLoaded = true;
-      try { codexSnap = codex.store.readSnapshot(); } catch { codexSnap = null; }
+      try { codexSnap = codex.store.readSnapshot({ maxAgeMs: 250 }) ?? {}; } catch { codexSnap = null; }
     }
     return codexSnap;
   };
   const getDshSnap = () => {
     if (!dshSnapLoaded) {
       dshSnapLoaded = true;
-      try { dshSnap = dsh ? dsh.store.readSnapshot() : null; } catch { dshSnap = null; }
+      try { dshSnap = dsh ? dsh.store.readSnapshot({ maxAgeMs: 250 }) ?? {} : null; } catch { dshSnap = null; }
     }
     return dshSnap;
   };
@@ -186,20 +194,24 @@ async function waitMultipleTasks({ tasks, full, mode = 'any', waitSeconds = 60 }
   const clampedWait = Math.max(0, Math.min(Number(waitSeconds ?? 60), 120));
   const deadline = Date.now() + clampedWait * 1000;
 
-  const fetchAll = async (previous = []) => Promise.all(normalized.map(async (item, i) => {
-    if (previous[i]?.responseText !== undefined && previous[i].status !== 'running') return previous[i];
-    try {
-      const detail = await item.target.waitTask({ taskId: item.taskId, waitSeconds: 0, briefRunning: !full });
-      return { executor: item.executor, taskId: item.taskId, ...detail };
-    } catch (err) {
-      return {
-        executor: item.executor,
-        taskId: item.taskId,
-        status: 'error',
-        error: err?.message || String(err),
-      };
-    }
-  }));
+  const fetchAll = async (previous = []) => {
+    if (previous.length) codexSnapLoaded = dshSnapLoaded = false;
+    return Promise.all(normalized.map(async (item, i) => {
+      if (previous[i]?.responseText !== undefined && previous[i].status !== 'running') return previous[i];
+      try {
+        const detail = await item.target.waitTask({ taskId: item.taskId, waitSeconds: 0, briefRunning: !full,
+          snapshot: item.target === codex ? getCodexSnap() : getDshSnap() });
+        return { executor: item.executor, taskId: item.taskId, ...detail };
+      } catch (err) {
+        return {
+          executor: item.executor,
+          taskId: item.taskId,
+          status: 'error',
+          error: err?.message || String(err),
+        };
+      }
+    }));
+  };
 
   const isTerminal = (t) => t.status !== 'running' && t.status !== 'error';
   const isSatisfied = (list) => {
@@ -286,22 +298,50 @@ async function executeTool(name, args = {}) {
       codex: codex.getStatusSnapshot({ cwd: args.cwd || null }),
       activeLocks: codex.locks.listActiveLocks(),
       desktopLocks: codex.desktopLocks.listActiveLocks(),
-      worktrees: worktrees.list({ cwd: args.cwd }),
+      concurrencySlots: codex.gate.listActiveSlots(),
+      worktrees: await worktrees.listAsync({ cwd: args.cwd }),
     };
   }
 
   const selected = name.startsWith('codex_') ? codex : dsh;
   const action = args.action;
   if (schema.properties.action && !schema.properties.action.enum.includes(action)) throw new Error('无效的 action');
+  if (name === 'orch_lease') {
+    const { scope = 'workspace', mode = 'write', cwd, label, lease_id, wait_seconds = 0 } = args;
+    if (!['workspace', 'desktop'].includes(scope) || !['read', 'write'].includes(mode)) throw new Error('无效的 scope 或 mode');
+    if (!Number.isFinite(wait_seconds) || wait_seconds < 0 || wait_seconds > 120) throw new Error('wait_seconds 须在 0~120 之间');
+    if (label !== undefined && typeof label !== 'string') throw new Error('label 必须为字符串');
+    const manager = scope === 'desktop' ? codex.desktopLocks : codex.locks;
+    if (scope === 'workspace' && !cwd) throw new Error('工作区租约需要绝对 cwd');
+    const target = scope === 'desktop' ? manager.lockDir : cwd;
+    if (action === 'list') {
+      const key = canonicalizeDirectory(target).compareKey;
+      return manager.listActiveLocks().filter(l => directoriesOverlap(key, l.compareKey || l.cwd))
+        .map(l => ({ ...l, ...(leases.has(l.taskId) && { lease_id: l.taskId }) }));
+    }
+    if (action === 'release') {
+      if (!lease_id) throw new Error('释放租约需要 lease_id');
+      const held = leases.get(lease_id);
+      if (held?.manager !== manager || path.resolve(held.target) !== path.resolve(target)) throw new Error('当前窗口未持有该租约');
+      manager.release(lease_id);
+      leases.delete(lease_id);
+      return { released: true, lease_id };
+    }
+    const id = 'lease-' + randomUUID();
+    const { lockFile, ...record } = await manager.acquireAsync({ taskId: id, executor: 'orch', cwd: target,
+      mode, label, waitForLockMs: wait_seconds * 1000 });
+    leases.set(id, { manager, target });
+    return { ...record, scope, lease_id: id };
+  }
   if (name === 'orch_worktree') {
-    if (action === 'list') return worktrees.list({ cwd: args.cwd, inspect: args.inspect === true });
+    if (action === 'list') return worktrees.listAsync({ cwd: args.cwd, inspect: args.inspect === true });
     if (args.dry_run !== undefined && typeof args.dry_run !== 'boolean') throw new Error('dry_run 必须是布尔值');
     if (args.cwd !== undefined || args.inspect !== undefined) throw new Error('仅 list 支持 cwd 和 inspect');
     if (action === 'cleanup_expired') {
       if (args.task_id !== undefined || args.force || args.delete_branch) throw new Error('批量清理不支持单项参数');
-      return worktrees.cleanupExpired({ dryRun: args.dry_run === true });
+      return worktrees.cleanupExpiredAsync({ dryRun: args.dry_run === true });
     }
-    return worktrees.cleanup({ taskId: args.task_id, deleteBranch: args.delete_branch === true,
+    return worktrees.cleanupAsync({ taskId: args.task_id, deleteBranch: args.delete_branch === true,
       force: args.force === true, dryRun: args.dry_run === true });
   }
 
@@ -339,6 +379,7 @@ async function executeTool(name, args = {}) {
         prompt: args.prompt,
         reuseLatest: Boolean(args.reuse_latest),
         waitSeconds: args.wait_seconds,
+        waitForLockSeconds: args.wait_for_lock_seconds,
         timeoutSeconds: args.timeout_seconds,
         model: args.model || null,
         reasoningEffort: typeof args.reasoning_effort === 'string' ? args.reasoning_effort : null,
@@ -457,6 +498,9 @@ async function gracefulExit() {
   if (shuttingDown) return;
   shuttingDown = true;
   try {
+    for (const [id, { manager }] of leases) {
+      try { manager.release(id); } catch (err) { console.error(err.message); }
+    }
     await Promise.allSettled([dsh?.shutdown(), codex.shutdown()]);
   } finally {
     process.exit(0);

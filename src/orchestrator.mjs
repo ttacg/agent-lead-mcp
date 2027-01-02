@@ -17,7 +17,10 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DshAcpClient } from './acp-client.mjs';
 import { StateStore } from './state-store.mjs';
-import { WorkspaceLockManager, canonicalizeDirectory } from './workspace-lock.mjs';
+import { ConcurrencyGate } from './concurrency-gate.mjs';
+import { truncateHeadTail } from './codex-client.mjs';
+import { publish } from './atomic-json.mjs';
+import { LeaseStore, describeOwner, WorkspaceLockManager, canonicalizeDirectory } from './workspace-lock.mjs';
 import { buildEffectivePrompt, normalizeContextFileList, resolveContextFiles } from './context-files.mjs';
 import { WorktreeManager } from './worktree-manager.mjs';
 import {
@@ -76,6 +79,9 @@ export class DeepSeekOrchestrator {
     this.store = new StateStore(this.stateDir);
     this.locks = new WorkspaceLockManager(options.lockDir || this.store.locksDir);
     this.desktopLocks = new WorkspaceLockManager(path.join(this.locks.lockDir, 'desktop'));
+    this.sessionLocks = new LeaseStore(path.join(this.locks.lockDir, 'sessions'));
+    this.gate = new ConcurrencyGate(this.locks.lockDir);
+    this.warnings = new Map();
     this.worktrees = options.worktreeManager || new WorktreeManager(path.join(this.store.baseDir, 'worktrees'));
     this.cancelWaitMs = options.cancelWaitMs ?? 20000;
     this.controlTimeoutMs = options.controlTimeoutMs ?? DEFAULT_CONTROL_TIMEOUT_MS;
@@ -155,6 +161,12 @@ export class DeepSeekOrchestrator {
 
       boundClient = client;
       this.client = client;
+      if (this.executor !== 'codex' && client.extraEnv &&
+          !['TMPDIR', 'TEMP', 'TMP'].some(key => Object.hasOwn(client.extraEnv, key))) {
+        this.tmpDir = path.join(this.stateDir, 'tmp', this.store.instanceId);
+        fs.mkdirSync(this.tmpDir, { recursive: true });
+        Object.assign(client.extraEnv, { TMPDIR: this.tmpDir, TEMP: this.tmpDir, TMP: this.tmpDir });
+      }
       await client.start();
       this.#writeSnapshotNow();
       return client;
@@ -187,6 +199,45 @@ export class DeepSeekOrchestrator {
     return result;
   }
 
+  #claimSession(sessionId, cwd) {
+    if (typeof sessionId !== 'string' || !sessionId.trim()) throw new Error('无效会话 ID');
+    const taskId = this.executor + '/' + sessionId;
+    const leases = this.sessionLocks;
+    if (leases.held.has(taskId) && !leases.held.get(taskId).stopUnconfirmed) return;
+    leases.gate(() => {
+      const owner = leases.scan().find(l => l.taskId === taskId);
+      if (owner) throw Object.assign(new Error('SESSION_BUSY：' + describeOwner(owner)), {
+        code: 'SESSION_BUSY', conflict: owner,
+      });
+      leases.saveLease({ taskId, sessionId, cwd, executor: this.executor }, {}, taskId);
+    });
+  }
+
+  #releaseSession(sid) {
+    this.sessionLocks.release(this.executor + '/' + sid);
+  }
+
+  #forgetSession(sid) {
+    const record = this.sessions.get(sid);
+    if (record?.ephemeral && this.executor === 'codex' && /^[\w-]{1,100}$/.test(sid)) {
+      fs.rmSync(path.join(this.stateDir, 'threads', sid + '.json'), { force: true });
+    }
+    this.sessions.delete(sid);
+    this.#releaseSession(sid);
+  }
+
+  async #latest(cwd) {
+    const matches = [...this.sessions.values()]
+      .filter(s => s.activeInProcess && this.#sameDir(s.cwd, cwd))
+      .sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt));
+    const idle = matches.find(s => !s.activeTaskId && !s.dedicated && !this.pendingSessions.has(s.sessionId));
+    if (idle) return idle.sessionId;
+    if (matches.length) throw Object.assign(new Error('SESSION_BUSY：本地会话正在使用'), { code: 'SESSION_BUSY' });
+    const client = await this.ensureClient();
+    const listed = await client.request('session/list', { cwd }, { timeoutMs: this.controlTimeoutMs });
+    return listed?.sessions?.[0]?.sessionId || null;
+  }
+
   async openSession({
     dedicated = null,
     cwd,
@@ -208,24 +259,8 @@ export class DeepSeekOrchestrator {
       }
     }
     const { canonical } = canonicalizeDirectory(cwd);
-    const client = dedicated || await this.ensureClient();
-
-    let targetSessionId = sessionId;
-
-    // 若要求复用该项目最近会话且未显式给 sessionId，优先查找内存中活跃会话，再查持久化列表
-    if (!targetSessionId && reuseLatest) {
-      const localMatch = [...this.sessions.values()]
-        .filter((s) => s.activeInProcess && this.#sameDir(s.cwd, canonical))
-        .sort((a, b) => b.lastUsedAt.localeCompare(a.lastUsedAt))[0];
-      if (localMatch) {
-        targetSessionId = localMatch.sessionId;
-      } else {
-        const listed = await client.request('session/list', { cwd: canonical }, { timeoutMs: this.controlTimeoutMs });
-        if (Array.isArray(listed?.sessions) && listed.sessions.length > 0) {
-          targetSessionId = listed.sessions[0].sessionId;
-        }
-      }
-    }
+    if (this.shuttingDown) throw new Error('编排器正在退出');
+    const targetSessionId = sessionId || (reuseLatest ? await this.#latest(canonical) : null);
 
     // 本次调用自行申请的 pending 锁集合；若由 runTask 传入 _lockedSessionIds，则所有权移交给 runTask 的 finally 统一释放
     const localPendingLocks = new Set();
@@ -235,6 +270,7 @@ export class DeepSeekOrchestrator {
       if (this.pendingSessions.has(sid)) {
         throw Object.assign(new Error(`会话 ${sid} 正在初始化、恢复或关闭中，请稍后重试。`), { code: 'SESSION_BUSY' });
       }
+      this.#claimSession(sid, canonical);
       this.pendingSessions.add(sid);
       if (_lockedSessionIds) _lockedSessionIds.add(sid);
       else localPendingLocks.add(sid);
@@ -246,13 +282,14 @@ export class DeepSeekOrchestrator {
 
     let createdNewSession = false;
     try {
+      const client = dedicated || await this.ensureClient();
       const savedMeta = targetSessionId ? this.#readSavedCodexThread(targetSessionId) : null;
       let record;
       let action = 'created';
 
       if (targetSessionId) {
         const existing = this.sessions.get(targetSessionId);
-        if (existing?.dedicated) throw new Error("SESSION_BUSY: dedicated");
+        if (existing?.dedicated) throw Object.assign(new Error('专属会话正在使用'), { code: 'SESSION_BUSY' });
         if (existing?.activeTaskId && existing.client && existing.client !== client) {
           throw Object.assign(new Error('会话仍有运行中的任务'), { code: 'SESSION_BUSY' });
         }
@@ -260,11 +297,19 @@ export class DeepSeekOrchestrator {
           if (!this.#sameDir(existing.cwd, canonical)) {
             throw new Error(`会话 ${targetSessionId} 绑定目录为 ${existing.cwd}，与请求的 ${canonical} 不一致。`);
           }
-          const applySandboxNow = this.executor === 'codex' && sandbox && (!_deferSandboxWiden || sandbox === 'read-only');
-          if (existing.activeTaskId && (model || typeof reasoningEffort === 'string' || applySandboxNow)) {
+          const widening = existing.sandbox === 'read-only' && sandbox === 'workspace-write';
+          const applySandboxNow = this.executor === 'codex' && sandbox && !widening && (!_deferSandboxWiden || sandbox === 'read-only');
+          if (existing.activeTaskId && (model || typeof reasoningEffort === 'string' || sandbox)) {
             throw Object.assign(new Error('请先等待或取消当前任务，再更改会话配置。'), { code: 'SESSION_BUSY' });
           }
           if (applySandboxNow) {
+            if (savedMeta && /^[\w-]{1,100}$/.test(targetSessionId)) {
+              const updatedAt = new Date().toISOString();
+              const file = path.join(this.stateDir, 'threads', targetSessionId + '.json');
+              if (fs.existsSync(file)) publish(file, { ...savedMeta, sandbox, updatedAt });
+              const thread = client.threads?.get(targetSessionId);
+              if (thread) Object.assign(thread, { sandbox, updatedAt });
+            }
             existing.sandbox = sandbox;
           }
           existing.lastUsedAt = new Date().toISOString();
@@ -273,7 +318,7 @@ export class DeepSeekOrchestrator {
         } else {
           // 通过原生 ACP session/resume 恢复已持久化会话
           const existingSandbox = existing?.sandbox || savedMeta?.sandbox || 'native';
-          const effectiveSandbox = _deferSandboxWiden
+          const effectiveSandbox = _deferSandboxWiden || existingSandbox === 'read-only'
             ? (sandbox === 'read-only' ? 'read-only' : existingSandbox)
             : (sandbox || existingSandbox);
           const res = await client.request('session/resume', {
@@ -311,11 +356,8 @@ export class DeepSeekOrchestrator {
         }, { timeoutMs: this.sessionOpenTimeoutMs });
         const sel = extractSelection(res?.configOptions);
         // 在登记到 this.sessions 前立即占据 pendingSessions，防止初始化配置窗口被并发 reuse_latest / closeSession 争抢
-        if (!this.pendingSessions.has(res.sessionId)) {
-          this.pendingSessions.add(res.sessionId);
-          if (_lockedSessionIds) _lockedSessionIds.add(res.sessionId);
-          else localPendingLocks.add(res.sessionId);
-        }
+        if (!res?.sessionId) throw new Error('执行器未返回会话 ID');
+        acquirePending(res.sessionId);
         record = {
           sessionId: res.sessionId,
           dedicated,
@@ -340,6 +382,10 @@ export class DeepSeekOrchestrator {
 
       try {
         if (!dedicated) record.client = client;
+        // 显式打开仅登记下一轮的放宽请求，成功完成前保留原沙箱。
+        if (!_deferSandboxWiden && sandbox) {
+          record.pendingSandbox = record.sandbox === 'read-only' && sandbox === 'workspace-write' ? sandbox : null;
+        }
         const callerSpecifiedEffort = typeof reasoningEffort === 'string';
         const requestedOpenCodeModel = this.openCode
           ? (model || ((action === 'created' || action === 'resumed') && DEFAULT_OPENCODE_MODEL ? DEFAULT_OPENCODE_MODEL : null))
@@ -411,6 +457,8 @@ export class DeepSeekOrchestrator {
         }
 
         this.#writeSnapshotNow();
+        // 初始化和写盘耗时不计入空闲时间，避免刚打开就触发短 TTL 回收。
+        record.lastUsedAt = new Date().toISOString();
         return {
           action,
           sessionId: record.sessionId,
@@ -418,6 +466,7 @@ export class DeepSeekOrchestrator {
           model: record.model,
           reasoningEffort: record.reasoningEffort,
           ...(this.executor === 'codex' && record.sandbox ? { sandbox: record.sandbox } : {}),
+          ...(record.pendingSandbox && { pendingSandbox: record.pendingSandbox }),
           activeTaskId: record.activeTaskId,
           availableConfigOptions: this.#summarizeConfigOptions(record.configOptions),
         };
@@ -428,6 +477,7 @@ export class DeepSeekOrchestrator {
     } finally {
       for (const sid of localPendingLocks) {
         this.pendingSessions.delete(sid);
+        if (!this.sessions.has(sid)) this.#releaseSession(sid);
       }
       if (createdNewSession && !_lockedSessionIds && !this.shuttingDown) {
         this.#triggerIdleEviction();
@@ -440,12 +490,13 @@ export class DeepSeekOrchestrator {
       error.message += ' rollback blocked: active session ' + record.sessionId;
       return;
     }
-    this.sessions.delete(record.sessionId);
+
     try {
       await (record.dedicated || this.client).request('session/close', { sessionId: record.sessionId }, { timeoutMs: this.controlTimeoutMs });
     } catch (cause) {
       error.message += ' rollback session ' + record.sessionId + ': ' + cause.message;
     }
+    this.#forgetSession(record.sessionId);
     try { this.#writeSnapshotNow(); } catch (cause) { error.message += ' rollback snapshot: ' + cause.message; }
   }
 
@@ -499,6 +550,7 @@ export class DeepSeekOrchestrator {
     cwd = null,
     prompt,
     reuseLatest = false,
+    waitForLockSeconds = 0,
     waitSeconds = DEFAULT_WAIT_SECONDS,
     timeoutSeconds = DEFAULT_TIMEOUT_SECONDS,
     model = null,
@@ -548,6 +600,11 @@ export class DeepSeekOrchestrator {
     const clampedTimeout = clampNumber(timeoutSeconds, DEFAULT_TIMEOUT_SECONDS, 10, 3600, 'timeout_seconds');
     const taskId = `task-${randomUUID().slice(0, 12)}`;
 
+    if (this.shuttingDown) throw new Error('编排器正在退出');
+    const waitMs = clampNumber(waitForLockSeconds, 0, 0, 120, 'wait_for_lock_seconds') * 1000;
+    if (!sessionId && reuseLatest && isolation !== 'worktree') {
+      sessionId = await this.#latest(canonicalizeDirectory(cwd).canonical);
+    }
     let session = sessionId ? this.sessions.get(sessionId) : null;
     const savedMeta = sessionId ? this.#readSavedCodexThread(sessionId) : null;
     let effectiveSandbox = sandbox;
@@ -557,7 +614,7 @@ export class DeepSeekOrchestrator {
           throw new Error('sandbox 只接受 workspace-write 或 read-only。');
         }
       } else {
-        effectiveSandbox = session?.sandbox || savedMeta?.sandbox || 'native';
+        effectiveSandbox = session?.pendingSandbox || session?.sandbox || savedMeta?.sandbox || 'native';
       }
       if (effectiveSandbox === 'native' && (writableRoots.length || networkAccess)) effectiveSandbox = 'workspace-write';
       if (effectiveSandbox === 'read-only' && desktop) throw new Error('read-only cannot control the desktop');
@@ -570,24 +627,23 @@ export class DeepSeekOrchestrator {
     }
 
     // 分别记录新建资源和实际会话身份，后者也用于续接任务的审计。
-    let repoStatus = null;
     let worktreeInfo = null;
     let activeWorktree = null;
     let targetCwd = session?.cwd || cwd || savedMeta?.cwd;
     if (isolation === 'worktree') {
       const { canonical: baseCwd } = canonicalizeDirectory(cwd);
       resolveContextFiles({ baseCwd, contextFiles: normalizedContextFiles });
-      repoStatus = this.worktrees.inspectRepoStatus(baseCwd);
+      const repoStatus = await this.worktrees.inspectRepoStatusAsync(baseCwd);
       if (repoStatus.dirty && !allowDirtyBase) {
         const paths = repoStatus.entries.slice(0, 10).map((entry) => entry.path);
         throw Object.assign(new Error(`主仓库存在未提交改动：${paths.join('、')}`), {
           code: 'WORKTREE_UNSYNCED_CHANGES',
         });
       }
-      try { this.worktrees.maybeGC(); } catch (err) { console.error('GC:', err.message); }
-      worktreeInfo = this.worktrees.create({
+      try { await this.worktrees.maybeGC(true); } catch (err) { console.error('GC:', err.message); }
+      worktreeInfo = await this.worktrees.createAsync({
         title, prompt, ttlDays, pinned,
-        taskId, executor: this.executor, cwd: baseCwd, baseCommit: repoStatus.baseCommit,
+        taskId, executor: this.executor, cwd: baseCwd, allowDirtyBase,
       });
       activeWorktree = worktreeInfo;
       targetCwd = worktreeInfo.effectiveCwd;
@@ -624,8 +680,8 @@ export class DeepSeekOrchestrator {
 
     let resolvedContextFiles;
     let client, dedicated;
-    let lockMode = access || (this.executor === 'codex' && effectiveSandbox === 'read-only' ? 'read' : 'write');
-    let lockAcquired = false;
+    const lockMode = access || (this.executor === 'codex' && effectiveSandbox === 'read-only' ? 'read' : 'write');
+    let lockAcquired = false, slotAcquired = false;
     let desktopLockAcquired = false;
     let createdSession, task, effectivePrompt, logged = false;
     const lockedSessionIds = new Set();
@@ -639,6 +695,7 @@ export class DeepSeekOrchestrator {
             : `会话 ${sessionId} 正在恢复或启动中，请稍后重试。`,
         ), { code: 'SESSION_BUSY' });
       }
+      this.#claimSession(sessionId, targetCwd);
       this.pendingSessions.add(sessionId);
       lockedSessionIds.add(sessionId);
     }
@@ -650,100 +707,24 @@ export class DeepSeekOrchestrator {
         contextFiles: normalizedContextFiles,
       });
       const imageMeta = inspectImages(targetCwd, images);
-      if (codex && !reuseLatest) policy(targetCwd, effectiveSandbox, writableRoots, networkAccess, approvalPolicy, activeWorktree);
-      if (isolated) {
-        dedicated = this.clientFactory({
-          desktop, subagents, onSessionUpdate: p => this.#handleSessionUpdate(p),
-          onExit: () => {},
-        });
-        await dedicated.start();
-      }
-      const explicitSandbox = sandbox !== undefined && sandbox !== null ? sandbox : null;
-      // 恢复或自动复用已有会话时，仅在显式收紧到 read-only 时提前透传并持久化；
-      // 权限放宽（如 read-only -> workspace-write）在拿锁并跑完 turn 后再持久化，
-      // 防止锁冲突或启动失败永久污染原会话的默认沙箱。
-      const openSandbox = codex && explicitSandbox && explicitSandbox !== 'native' ? explicitSandbox : null;
-      if (!session?.activeInProcess || (session.client && (session.client !== this.client || !session.client.isAlive()))) {
-        const opened = await this.openSession({
-          cwd: targetCwd, dedicated,
-          sessionId: sessionId || null,
-          reuseLatest: Boolean(reuseLatest && !sessionId && !worktreeInfo),
-          model,
-          reasoningEffort,
-          _lockedSessionIds: lockedSessionIds,
-          _deferSandboxWiden: codex,
-          ...(openSandbox ? { sandbox: openSandbox } : {}),
-        });
-        session = this.sessions.get(opened.sessionId);
-        if (opened.action === 'created') createdSession = session;
-      } else if (model || typeof reasoningEffort === 'string') {
-        await this.openSession({
-          cwd: session.cwd,
-          sessionId: session.sessionId,
-          model,
-          reasoningEffort,
-          _lockedSessionIds: lockedSessionIds,
-        });
-      }
-
-      if (!lockedSessionIds.has(session.sessionId)) {
-        if (this.pendingSessions.has(session.sessionId) || session.activeTaskId) {
-          throw Object.assign(new Error(`会话 ${session.sessionId} 当前已有在途任务或正在启动中，请稍后重试。`), { code: 'SESSION_BUSY' });
-        }
-        this.pendingSessions.add(session.sessionId);
-        lockedSessionIds.add(session.sessionId);
-      }
-
-      if (this.executor === 'codex') {
-        if (sandbox === undefined || sandbox === null) {
-          effectiveSandbox = session?.sandbox || savedMeta?.sandbox || 'native';
-          if (effectiveSandbox === 'native' && (writableRoots.length || networkAccess)) effectiveSandbox = 'workspace-write';
-        }
-        lockMode = access || (effectiveSandbox === 'read-only' ? 'read' : 'write');
-      }
-
-      if (activeWorktree) session.worktreeMeta = activeWorktree;
-      if (session.activeTaskId) {
-        const busyTask = this.tasks.get(session.activeTaskId);
-        const err = new Error(
-          `会话 ${session.sessionId} 当前已有在途任务 ${session.activeTaskId}（状态：${busyTask?.status || 'running'}），请先等待或取消。`,
-        );
-        err.code = 'SESSION_BUSY';
-        throw err;
-      }
-
-      client = dedicated || await this.ensureClient();
-      if (!dedicated && session.client && session.client !== client) throw new Error('会话所属进程已更换，请重试');
-      if (!dedicated) session.client = client;
-      const requested = codex && policy(session.cwd, effectiveSandbox, writableRoots, networkAccess, approvalPolicy, activeWorktree);
-      if (session.activeTaskId || (session.dedicated && session.dedicated !== dedicated)) throw new Error('SESSION_BUSY');
-      if (codex && !this.#sameDir(session.cwd, canonicalizeDirectory(session.cwd).canonical)) throw new Error('执行目录身份已变化');
-      if (imageMeta.length) client.requireVision(session.model);
-      const metadata = {
-        ...(codex && { permissions: { requested, effective: null } }),
-        ...(imageMeta.length && { images: imageMeta }),
-        ...(handoff.length && { handoffFrom: handoff.map(h => h.taskId) }),
-        ...(subagents && { subagents: { requested: true, events: [] } }),
-      };
-
+      const requested = codex && policy(targetCwd, effectiveSandbox, writableRoots, networkAccess, approvalPolicy, activeWorktree);
+      const deadline = performance.now() + waitMs;
+      const remaining = () => Math.max(0, deadline - performance.now());
+      const lease = { taskId, sessionId, executor: this.executor, promptPreview: prompt.trim().slice(0, 120) };
       // 获取目录读写锁，阻止不兼容的同一或父子重叠工作区并发
-      this.locks.acquire({
-        taskId,
-        sessionId: session.sessionId,
-        cwd: session.cwd,
+      await this.locks.acquireAsync({
+        ...lease, waitForLockMs: remaining(),
+        cwd: targetCwd,
         mode: lockMode, roots: requested?.writableRoots,
-        executor: this.executor,
       });
       lockAcquired = true;
 
       if (desktop) {
         try {
-          this.desktopLocks.acquire({
-            taskId,
-            sessionId: session.sessionId,
+          await this.desktopLocks.acquireAsync({
+            ...lease, waitForLockMs: remaining(),
             cwd: this.desktopLocks.lockDir,
             mode: 'write',
-            executor: this.executor,
           });
           desktopLockAcquired = true;
         } catch (error) {
@@ -762,6 +743,87 @@ export class DeepSeekOrchestrator {
         }
       }
 
+      await this.gate.acquireSlotAsync({ ...lease, cwd: targetCwd, waitForSlotMs: remaining() });
+      slotAcquired = true;
+      if (this.shuttingDown) throw new Error('编排器正在退出');
+      const savePid = owner => {
+        const childPid = (owner.rpc || owner).getChildPid?.();
+        if (!childPid) return;
+        this.locks.updateLockMeta(taskId, { childPid });
+        if (desktop) this.desktopLocks.updateLockMeta(taskId, { childPid });
+        this.gate.updateSlotMeta(taskId, { childPid });
+      };
+      if (isolated) {
+        dedicated = this.clientFactory({
+          desktop, subagents, onSessionUpdate: p => this.#handleSessionUpdate(p),
+          onExit: () => {},
+        });
+        try { await dedicated.start(); } finally { savePid(dedicated); }
+      } else {
+        client = await this.ensureClient();
+        savePid(client);
+      }
+      const explicitSandbox = sandbox !== undefined && sandbox !== null ? sandbox : null;
+      // 恢复或自动复用已有会话时，仅在显式收紧到 read-only 时提前透传并持久化；
+      // 权限放宽（如 read-only -> workspace-write）在拿锁并跑完 turn 后再持久化，
+      // 防止锁冲突或启动失败永久污染原会话的默认沙箱。
+      const openSandbox = codex && explicitSandbox && explicitSandbox !== 'native' ? explicitSandbox : null;
+      if (!session?.activeInProcess || (session.client && (session.client !== this.client || !session.client.isAlive()))) {
+        const opened = await this.openSession({
+          cwd: targetCwd, dedicated,
+          sessionId: sessionId || null,
+          reuseLatest: false,
+          model,
+          reasoningEffort,
+          _lockedSessionIds: lockedSessionIds,
+          _deferSandboxWiden: codex,
+          ...(openSandbox ? { sandbox: openSandbox } : {}),
+        });
+        session = this.sessions.get(opened.sessionId);
+        if (opened.action === 'created') createdSession = session;
+      } else if (model || typeof reasoningEffort === 'string' || openSandbox === 'read-only') {
+        await this.openSession({
+          cwd: session.cwd,
+          sessionId: session.sessionId,
+          sandbox: openSandbox, _deferSandboxWiden: true,
+          model,
+          reasoningEffort,
+          _lockedSessionIds: lockedSessionIds,
+        });
+      }
+
+      if (!lockedSessionIds.has(session.sessionId)) {
+        if (this.pendingSessions.has(session.sessionId) || session.activeTaskId) {
+          throw Object.assign(new Error(`会话 ${session.sessionId} 当前已有在途任务或正在启动中，请稍后重试。`), { code: 'SESSION_BUSY' });
+        }
+        this.pendingSessions.add(session.sessionId);
+        lockedSessionIds.add(session.sessionId);
+      }
+
+      if (activeWorktree) session.worktreeMeta = activeWorktree;
+      if (session.activeTaskId) {
+        const busyTask = this.tasks.get(session.activeTaskId);
+        const err = new Error(
+          `会话 ${session.sessionId} 当前已有在途任务 ${session.activeTaskId}（状态：${busyTask?.status || 'running'}），请先等待或取消。`,
+        );
+        err.code = 'SESSION_BUSY';
+        throw err;
+      }
+
+      client = dedicated || client;
+      if (!dedicated && (this.client !== client || (session.client && session.client !== client))) throw new Error('会话所属进程已更换，请重试');
+      if (!dedicated) session.client = client;
+      if (this.shuttingDown) throw new Error('编排器正在退出');
+      if (session.activeTaskId || (session.dedicated && session.dedicated !== dedicated)) throw new Error('SESSION_BUSY');
+      if (codex && !this.#sameDir(session.cwd, canonicalizeDirectory(session.cwd).canonical)) throw new Error('执行目录身份已变化');
+      if (imageMeta.length) client.requireVision(session.model);
+      const metadata = {
+        ...(codex && { permissions: { requested, effective: null } }),
+        ...(imageMeta.length && { images: imageMeta }),
+        ...(handoff.length && { handoffFrom: handoff.map(h => h.taskId) }),
+        ...(subagents && { subagents: { requested: true, events: [] } }),
+      };
+
       let resolveDone;
       const donePromise = new Promise((resolve) => {
         resolveDone = resolve;
@@ -772,7 +834,7 @@ export class DeepSeekOrchestrator {
       effectivePrompt = buildEffectivePrompt(prompt, resolvedContextFiles, {
         cwd: session.cwd,
         baseCommit: activeWorktree?.baseCommit || null,
-        dirtyBaseAllowed: Boolean(allowDirtyBase && repoStatus?.dirty),
+        dirtyBaseAllowed: Boolean(allowDirtyBase && worktreeInfo?.dirtyBase),
       });
       if (!codex && access === 'read') {
         effectivePrompt = 'Read-only reconnaissance (advisory shared read lock only; no OS sandbox). Do not modify, create, or delete files or external state.\n\n' + effectivePrompt;
@@ -868,18 +930,25 @@ export class DeepSeekOrchestrator {
         if (session.activeTaskId === taskId) session.activeTaskId = null;
       }
 
-      if (desktopLockAcquired) undo('desktop ' + taskId, () => this.desktopLocks.release(taskId));
-      if (lockAcquired) undo('workspace ' + taskId, () => this.locks.release(taskId));
-      if (createdSession) await this.#rollbackSession(createdSession, error);
+      const stopped = !dedicated || await this.#stopClient(dedicated, 1500, [task || { taskId, sessionId: session?.sessionId }]);
+      if (!stopped) error.message += '；stop_unconfirmed，保留锁与槽位';
+      if (stopped && slotAcquired) undo('slot', () => this.gate.releaseSlot(taskId));
+      if (stopped && desktopLockAcquired) undo('desktop ' + taskId, () => this.desktopLocks.release(taskId));
+      if (stopped && lockAcquired) undo('workspace ' + taskId, () => this.locks.release(taskId));
+      if (stopped && createdSession) await this.#rollbackSession(createdSession, error);
       else if (task) undo('snapshot', () => this.#writeSnapshotNow());
-      if (dedicated) await dedicated.stop(1500);
-      if (worktreeInfo) undo(worktreeInfo.worktreeRoot + ' ' + worktreeInfo.branch, () => {
-        const result = this.worktrees.cleanup({ taskId, deleteBranch: true }, true);
-        if (!result.branchDeleted) throw new Error(result.branchError);
-      });
+      if (stopped && worktreeInfo) {
+        try {
+          const result = await this.worktrees.cleanupAsync({ taskId, deleteBranch: true }, true);
+          if (!result.branchDeleted) throw new Error(result.branchError);
+        } catch (cause) { error.message += '；回滚失败 ' + worktreeInfo.worktreeRoot + ' ' + worktreeInfo.branch + ': ' + cause.message; }
+      }
       throw error;
     } finally {
-      for (const sid of lockedSessionIds) this.pendingSessions.delete(sid);
+      for (const sid of lockedSessionIds) {
+        this.pendingSessions.delete(sid);
+        if (!this.sessions.has(sid)) this.#releaseSession(sid);
+      }
     }
 
     if (task.worktree) {
@@ -901,6 +970,10 @@ export class DeepSeekOrchestrator {
           }
         }
         if (task.cancelReason) return { stopReason: 'cancelled' };
+        if (resolvedContextFiles.length) {
+          const current = resolveContextFiles({ baseCwd: task.baseCwd, effectiveCwd: task.cwd, contextFiles: normalizedContextFiles });
+          if (JSON.stringify(current) !== JSON.stringify(resolvedContextFiles)) throw new Error('context_files 已发生变化，拒绝执行');
+        }
         if (task.metadata.images && JSON.stringify(inspectImages(session.cwd, images)) !== JSON.stringify(task.metadata.images)) throw new Error('图片已发生变化');
         return await client.request('session/prompt', {
           sessionId: session.sessionId,
@@ -909,19 +982,23 @@ export class DeepSeekOrchestrator {
         });
       } finally {
         if (dedicated) {
-          await dedicated.stop(4000);
+          await this.#stopClient(dedicated, 4000, [task]);
           session.activeInProcess = false;
           session.dedicated = null;
         }
       }
     })
       .then((res) => {
-        const stopReason = res?.stopReason || 'end_turn';
-        if (codex && (effectiveSandbox === 'read-only' || ['completed','end_turn'].includes(stopReason))) session.sandbox = effectiveSandbox;
+        const stopReason = res?.stopReason ?? null;
+        const normal = ['completed', 'end_turn', 'stop'].includes(stopReason);
+        if (codex && (effectiveSandbox === 'read-only' || normal)) {
+          session.sandbox = effectiveSandbox;
+          session.pendingSandbox = null;
+        }
         const finalStatus = ['cancelled', 'interrupted'].includes(stopReason)
           ? (task.cancelReason === 'timeout' ? 'timed_out' : 'cancelled')
-          : ['failed', 'crashed'].includes(stopReason) ? stopReason : 'completed';
-        this.#finishTask(task, { status: finalStatus, stopReason, error: res?.error });
+          : ['failed', 'crashed'].includes(stopReason) ? stopReason : normal ? 'completed' : 'unknown_stop';
+        this.#finishTask(task, { status: finalStatus, stopReason, error: finalStatus === 'unknown_stop' ? '未知 stopReason：' + stopReason : res?.error });
       })
       .catch((error) => {
         const isCrash = error?.code === 'ACP_PROCESS_EXITED';
@@ -938,13 +1015,16 @@ export class DeepSeekOrchestrator {
   /**
    * 查询任务实时状态，或继续等待最多 waitSeconds 秒。
    */
-  async waitTask({ taskId, waitSeconds = DEFAULT_WAIT_SECONDS, briefRunning = false }) {
+  async waitTask({ taskId, waitSeconds = DEFAULT_WAIT_SECONDS, briefRunning = false, snapshot }) {
     const clampedWait = clampNumber(waitSeconds, DEFAULT_WAIT_SECONDS, 0, MAX_WAIT_SECONDS, 'wait_seconds');
     const task = this.tasks.get(taskId);
     if (!task) {
       const until = Date.now() + clampedWait * 1000;
       while (true) {
-        const observed = this.store.readTaskRecord(taskId, record => this.#belongsToExecutor(record));
+        const observed = snapshot === undefined
+          ? this.store.readTaskRecord(taskId, record => this.#belongsToExecutor(record))
+          : this.#observedTask(taskId, snapshot);
+        snapshot = undefined;
         if (!observed) throw new Error(`未找到任务：${taskId}`);
         if (observed.status !== 'running' || Date.now() >= until) return observed;
         await delay(Math.min(500, Math.max(1, until - Date.now())), undefined, { ref: false });
@@ -970,9 +1050,18 @@ export class DeepSeekOrchestrator {
     return formatTaskDetail(task, this.executor, this.sessions.get(task.sessionId));
   }
 
-  /**
-   * 向 DeepSeek 发送原生 ACP 取消指令，并等待子代理与目录锁清理完毕。
-   */
+  // 批量等待复用本轮快照，仍优先读取权威终态。
+  #observedTask(taskId, snapshot) {
+    const result = this.store.readResult(taskId);
+    if (result && this.#belongsToExecutor(result)) return result;
+    const observed = snapshot?.tasks?.find(t => t.taskId === taskId && this.#belongsToExecutor(t));
+    if (observed?.status === 'running' || !/^task-[\da-f-]+$/i.test(taskId)) return observed;
+    const terminal = this.store.readTerminalEvent(taskId);
+    if (!terminal || !this.#belongsToExecutor(terminal)) return observed;
+    const latest = this.store.readResult(taskId);
+    return latest && this.#belongsToExecutor(latest) ? latest : terminal;
+  }
+
   async cancelTask(taskId, reason = 'user_cancel', requestedAt = new Date().toISOString()) {
     const task = this.tasks.get(taskId);
     if (!task) {
@@ -985,6 +1074,10 @@ export class DeepSeekOrchestrator {
       return formatTaskDetail(task, this.executor, this.sessions.get(task.sessionId));
     }
 
+    if (task.finalizing) {
+      await task.donePromise;
+      return formatTaskDetail(task, this.executor, this.sessions.get(task.sessionId));
+    }
     if (task.cancelPromise) return task.cancelPromise;
     if (task.cancellation?.state === 'acknowledged' && !task.cancellation.waitTimedOut) return formatTaskDetail(task, this.executor, this.sessions.get(task.sessionId));
     task.cancelReason = reason;
@@ -1008,7 +1101,7 @@ export class DeepSeekOrchestrator {
     const owner = dedicated || session?.client || this.client;
     if (dedicated && !task.metadata.subagents?.enabled && !task.metadata.computerUse?.discovered) {
       // 发现阶段尚无可中断的轮次，仅停止该任务的专属进程。
-      await dedicated.stop(1500);
+      await this.#stopClient(dedicated, 1500, [task]);
     }
     if (owner?.isAlive()) {
       // 旧请求的迟到回执不能覆盖重试状态，单向通知只代表已发送。
@@ -1045,7 +1138,7 @@ export class DeepSeekOrchestrator {
 
     if (task.status === 'running' && dedicated) {
       // 专属隔离进程仅服务当前单一任务；取消等待超时后强停以释放桌面/工作区锁。
-      await dedicated.stop(1500).catch(() => {});
+      await this.#stopClient(dedicated, 1500, [task]);
       let drainTimer;
       try {
         await Promise.race([
@@ -1112,10 +1205,10 @@ export class DeepSeekOrchestrator {
       session.activeTaskId = null;
       // 仅当 Map 中仍指向同一条会话记录时才移除，防止误删并发重建的新会话
       if (this.sessions.get(sessionId) === session) {
-        this.sessions.delete(sessionId);
+        this.#forgetSession(sessionId);
       }
       if (dedicatedClient) {
-        await dedicatedClient.stop(4000).catch(() => {});
+        await this.#stopClient(dedicatedClient, 4000, []);
       }
       this.#writeSnapshotSafe('session_close');
       return { sessionId, closed: true, ...remote };
@@ -1183,7 +1276,7 @@ export class DeepSeekOrchestrator {
       .sort((a, b) => String(b.lastUsedAt || '').localeCompare(String(a.lastUsedAt || '')));
     for (const stale of inactive.slice(maxRetainedInactive)) {
       if (this.sessions.get(stale.sessionId) === stale) {
-        this.sessions.delete(stale.sessionId);
+        this.#forgetSession(stale.sessionId);
         changed = true;
       }
     }
@@ -1240,7 +1333,7 @@ export class DeepSeekOrchestrator {
         if ((candidate.client && candidate.client !== this.client) || !this.client?.isAlive()) {
           if (this.sessions.get(sid) === candidate) {
             candidate.activeInProcess = false;
-            this.sessions.delete(sid);
+            this.#forgetSession(sid);
             changed = true;
           }
           continue;
@@ -1249,7 +1342,7 @@ export class DeepSeekOrchestrator {
           await this.client.request('session/close', { sessionId: sid }, { timeoutMs: this.controlTimeoutMs });
           if (this.sessions.get(sid) === candidate) {
             candidate.activeInProcess = false;
-            this.sessions.delete(sid);
+            this.#forgetSession(sid);
             changed = true;
           }
         } catch (err) {
@@ -1311,6 +1404,7 @@ export class DeepSeekOrchestrator {
         state: t.cancellation?.state || null,
         message: `任务 ${t.taskId} 取消等待已超时，目前仍处于 running 状态且可能仍持有工作区锁。`,
       }));
+    warnings.push(...this.warnings.values());
     if (this.snapshotError) warnings.push({ ...this.snapshotError });
     return {
       executor: this.executor,
@@ -1329,6 +1423,33 @@ export class DeepSeekOrchestrator {
     const task = this.tasks.get(taskId);
     if (!task) return null;
     return { task, donePromise: task.donePromise };
+  }
+
+  async #stopClient(client, timeout, tasks) {
+    let reason;
+    try {
+      const result = await client.stop(timeout);
+      if (result?.stopped !== false) return true;
+      reason = result.reason || '未确认子进程退出';
+    } catch (err) { reason = err.message; }
+    for (const task of tasks) {
+      const { taskId, sessionId } = task;
+      if (task.stopUnconfirmed) continue;
+      task.stopUnconfirmed = true;
+      const message = 'stop_unconfirmed：' + reason;
+      (task.finalizeErrors ??= []).push(message);
+      this.warnings.set(taskId, { code: 'stop_unconfirmed', taskId, sessionId, message });
+      for (const manager of [this.locks, this.desktopLocks, this.gate, this.sessionLocks]) {
+        const key = manager === this.sessionLocks ? this.executor + '/' + sessionId : taskId;
+        try { manager.markStopUnconfirmed(key, { reason }); }
+        catch (err) {
+          task.finalizeErrors.push(err.message);
+          for (const lease of manager.held.values()) if (lease.taskId === key) lease.stopUnconfirmed = true;
+        }
+      }
+    }
+    this.#writeSnapshotSafe('stop_unconfirmed');
+    return false;
   }
 
   /**
@@ -1351,24 +1472,36 @@ export class DeepSeekOrchestrator {
       await this.evictPromise.catch(() => {});
     }
 
-    for (const task of this.tasks.values()) {
-      if (task.status === 'running') {
-        await this.cancelTask(task.taskId, 'orchestrator_shutdown').catch(() => {});
+    const running = [...this.tasks.values()].filter(t => t.status === 'running');
+    const shared = running.filter(t => !this.sessions.get(t.sessionId)?.dedicated);
+    const client = this.client;
+    await Promise.allSettled(running.map(t => this.cancelTask(t.taskId, 'orchestrator_shutdown')));
+    for (const session of [...this.sessions.values()]) {
+      if (shared.some(t => t.sessionId === session.sessionId)) continue;
+      if (session.activeTaskId) {
+        const task = this.tasks.get(session.activeTaskId);
+        if (session.dedicated) await this.#stopClient(session.dedicated, 4000, [task]);
+      } else {
+        await this.closeSession(session.sessionId, { force: true }).catch(() => {});
       }
     }
-
-    const dedicatedClients = [...this.sessions.values()].map((s) => s.dedicated).filter(Boolean);
-    for (const sessionId of [...this.sessions.keys()]) {
-      await this.closeSession(sessionId, { force: true }).catch(() => {});
-    }
-
-    if (this.client) {
-      await this.client.stop(4000).catch(() => {});
-    }
-    for (const dedicatedClient of dedicatedClients) {
-      if (dedicatedClient.isAlive?.() !== false) {
-        await dedicatedClient.stop(4000).catch(() => {});
+    if (client) await this.#stopClient(client, 4000, shared);
+    for (const task of running) {
+      if (task.status === 'running' && !task.finalizing) {
+        this.#finishTask(task, { status: 'cancelled', error: task.stopUnconfirmed ? 'stop_unconfirmed' : null });
       }
+      await task.donePromise;
+      if (!task.stopUnconfirmed && this.sessions.has(task.sessionId)) this.#forgetSession(task.sessionId);
+      if (task.stopUnconfirmed && task.resultPersisted) {
+        try { this.store.writeResult(task.taskId, formatTaskDetail(task, this.executor)); }
+        catch (err) { console.error(err.message); }
+      }
+    }
+    for (const manager of [this.gate, this.sessionLocks]) {
+      try { manager.releaseAll(); } catch (err) { console.error(err.message); }
+    }
+    if (this.tmpDir && !this.warnings.size) {
+      try { fs.rmdirSync(this.tmpDir); } catch { /* 仅回收空目录 */ }
     }
     try {
       this.locks.releaseAll();
@@ -1491,7 +1624,7 @@ export class DeepSeekOrchestrator {
         existing.status = status;
         existing.finishedAt = task.lastEventAt;
         if (contentText) {
-          existing.outputPreview = status === 'failed' ? contentText.slice(-1500) : contentText.slice(0, 1500);
+          existing.outputPreview = status === 'failed' ? truncateHeadTail(contentText) : contentText.slice(0, 1500);
         }
       }
       this.store.appendTaskEvent(task.taskId, {
@@ -1499,7 +1632,7 @@ export class DeepSeekOrchestrator {
         toolCallId: callId,
         title: existing?.title || 'unknown',
         status,
-        outputPreview: status === 'failed' ? contentText.slice(-1500) : contentText.slice(0, 1500),
+        outputPreview: status === 'failed' ? truncateHeadTail(contentText) : contentText.slice(0, 1500),
       });
     } else if (kind === 'usage_update') {
       task.usage = {
@@ -1565,11 +1698,21 @@ export class DeepSeekOrchestrator {
   }
 
   /** 统一收尾任务：清定时器、释放工作区锁、写终态日志与快照 */
-  #finishTask(task, { status, stopReason = null, error = null }) {
-    if (task.status !== 'running') return;
+  async #finishTask(task, { status, stopReason = null, error = null }) {
+    if (task.status !== 'running' || task.finalizing) return;
+    task.finalizing = true;
     if (task.timeoutTimer) {
       clearTimeout(task.timeoutTimer);
       task.timeoutTimer = null;
+    }
+    // 巡检完成前继续对外报告运行中，并保留会话和所有资源。
+    if (task.worktree) {
+      try {
+        const inspection = await this.worktrees.inspectAsync(task.worktree);
+        Object.assign(task.worktree, inspection);
+        const summary = formatTaskDetail({ ...task, status }, this.executor, this.sessions.get(task.sessionId)).responseText;
+        this.worktrees.recordUsage({ ...task, status, finishedAt: new Date().toISOString() }, summary, inspection);
+      } catch (err) { task.worktree.metadataError = err.message; }
     }
     task.status = status;
     task.stopReason = stopReason;
@@ -1591,7 +1734,7 @@ export class DeepSeekOrchestrator {
       session.imageInteractions = (session.imageInteractions || 0) + task.imageCalls;
     }
 
-    const finalizeErrors = [];
+    const finalizeErrors = task.finalizeErrors || [];
     const safeStep = (label, fn) => {
       try {
         fn();
@@ -1603,19 +1746,11 @@ export class DeepSeekOrchestrator {
     };
 
     try {
-      // 在锁保护下完成巡检，避免清理或下一轮写入改变本轮结果。
-      if (task.worktree) {
-        safeStep('worktree_record', () => {
-          try {
-            this.worktrees.recordUsage(task, formatTaskDetail(task, this.executor, this.sessions.get(task.sessionId)).responseText);
-          } catch (err) {
-            task.worktree.metadataError = err.message;
-            Object.assign(task.worktree, this.worktrees.inspect(task.worktree));
-          }
-        });
+      if (!task.stopUnconfirmed && !this.shuttingDown) {
+        safeStep('release_workspace_lock', () => this.locks.release(task.taskId));
+        safeStep('release_desktop_lock', () => this.desktopLocks.release(task.taskId));
+        safeStep('release_slot', () => this.gate.releaseSlot(task.taskId));
       }
-      safeStep('release_workspace_lock', () => this.locks.release(task.taskId));
-      safeStep('release_desktop_lock', () => this.desktopLocks.release(task.taskId));
 
       if (finalizeErrors.length) task.finalizeErrors = [...finalizeErrors];
       safeStep('append_task_end', () => this.store.appendTaskEvent(task.taskId, {
@@ -1726,6 +1861,8 @@ export class DeepSeekOrchestrator {
       }
     };
     this.store.writeSnapshot({
+      executor: this.executor,
+      warnings: [...this.warnings.values()],
       acpAlive: Boolean(this.client?.isAlive()),
       acpInitialized: Boolean(this.client?.initialized),
       sessions,

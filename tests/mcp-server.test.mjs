@@ -64,7 +64,7 @@ for (const enabled of [false, true]) test('MCP stdio 握手、工具与错误容
     assert.deepEqual(names, [
       'codex_session', 'codex_task_control', 'codex_task_run',
       ...(enabled ? ['dsh_session', 'dsh_task_control', 'dsh_task_run'] : []),
-      'orch_status', 'orch_tasks_wait', 'orch_worktree',
+      'orch_lease', 'orch_status', 'orch_tasks_wait', 'orch_worktree',
     ]);
     for (const name of ['codex_task_wait', 'codex_models', 'orch_worktree_cleanup', ...(enabled ? [] : ['dsh_task_run'])]) {
       const reply = await callRpc('tools/call', { name });
@@ -78,6 +78,7 @@ for (const enabled of [false, true]) test('MCP stdio 握手、工具与错误容
     // 同时校验两套声明和错误包装，后续状态查询确认执行者未冷启动。
     for (const name of names.filter(n => n.endsWith('_task_run'))) {
       const props = list.result.tools.find((tool) => tool.name === name).inputSchema.properties;
+      assert.deepEqual(props.wait_for_lock_seconds, { type: 'number', minimum: 0, maximum: 120, default: 0 });
       if (name === 'codex_task_run') {
         assert.equal(props.images.maxItems, 6);
         assert.equal(props.handoff_from.maxItems, 4);

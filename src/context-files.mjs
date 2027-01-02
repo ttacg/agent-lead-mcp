@@ -115,7 +115,9 @@ export function resolveContextFiles({ baseCwd, effectiveCwd = baseCwd, contextFi
 
 /** 仅增强执行者收到的指令，路径按 JSON 字符串转义以保留行边界。 */
 export function buildEffectivePrompt(prompt, resolvedFiles, { cwd, baseCommit = null, dirtyBaseAllowed = false } = {}) {
-  if (!resolvedFiles?.length) return prompt;
+  if (!resolvedFiles?.length) return dirtyBaseAllowed
+    ? `当前代码基于已提交基线 ${baseCommit}，不包含主目录未提交的改动。\n\n${prompt}`
+    : prompt;
   return [
     '【项目上下文】',
     `工作目录：${cwd}`,
