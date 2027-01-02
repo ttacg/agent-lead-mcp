@@ -456,12 +456,20 @@ export class CodexClient {
       }
       case 'session/list': {
         const key = cwd && canonicalizeDirectory(cwd).compareKey;
+        const entryKey = (entryCwd) => {
+          try {
+            return canonicalizeDirectory(entryCwd).compareKey;
+          } catch {
+            const resolved = path.resolve(entryCwd);
+            return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+          }
+        };
         const sessions = fs.readdirSync(this.threadDir).filter((name) => name.endsWith('.json'))
           .flatMap((name) => {
             try { return [this.#savedThread(name.slice(0, -5))]; } catch { return []; }
           })
           .filter((entry) => !(entry.ephemeral === true && !this.threads.has(entry.sessionId)))
-          .filter((entry) => !key || (process.platform === 'win32' ? entry.cwd.toLowerCase() : entry.cwd) === key)
+          .filter((entry) => !key || entryKey(entry.cwd) === key)
           .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
         return { sessions };
       }

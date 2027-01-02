@@ -540,6 +540,9 @@ test('5. CodexClient.#catalog 并发分页去重，首次失败后可重试成�
 
 test('6. getStatusSnapshot 仅对取消等待超时的运行中任务发出 CANCEL_WAIT_TIMED_OUT 告警', async (t) => {
   const root = makeTempDir(t, 'alm-conc-warn-');
+  // Node 22 下取消等待计时器已 unref，测试期间需单独保活事件循环。
+  const keepAlive = setTimeout(() => {}, 5000);
+  t.after(() => clearTimeout(keepAlive));
   const workDir = path.join(root, 'repo');
   fs.mkdirSync(workDir);
 

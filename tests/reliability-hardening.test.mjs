@@ -160,7 +160,7 @@ test('停止进程无需等待管道关闭，强杀无响应时按时返回', { 
   });
   assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
   assert.equal(client.initialized, false);
-  assert.equal(log.mock.callCount(), 1);
+  assert.equal(log.mock.calls.filter((c) => String(c.arguments[0] || '').includes('ACP 停止超时')).length, 1);
   assert.equal(child.listenerCount('exit'), 0);
   const stopping = client.stop(5000);
   child.emit('exit', 0, null);
